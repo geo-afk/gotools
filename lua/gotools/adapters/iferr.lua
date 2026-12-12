@@ -29,19 +29,27 @@ function M.run()
     return
   end
 
-  local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+  local winid    = vim.api.nvim_get_current_win()
+  local row, col = unpack(vim.api.nvim_win_get_cursor(winid))
   local offset   = byte_offset(bufnr, row - 1) + col
+  local bufutil  = require("gotools.utils.buf")
+  local valid    = bufutil.guard(bufnr)
+  local bin      = require("gotools.state").get("config").tools.iferr.bin
 
-  local content  = table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n")
+  local content  = bufutil.text(bufnr)
 
   local snippet  = {}
   job.run({
-    cmd      = { "iferr", "-pos", tostring(offset) },
+    cmd      = { bin, "-pos", tostring(offset) },
     stdin    = content,
     on_stdout= function(line) table.insert(snippet, line) end,
     on_exit  = function(code, _, stderr)
       if code ~= 0 or #snippet == 0 then
-        notify.error("iferr: " .. (stderr ~= "" and stderr or "no output"))
+        notify.error("iferr: " .. (stderr ~= "" and vim.trim(stderr) or "no output (is the cursor inside a function?)"))
+        return
+      end
+      if not valid() then
+        notify.warn("iferr: buffer changed while running, not inserted")
         return
       end
 
@@ -58,8 +66,9 @@ function M.run()
       vim.api.nvim_buf_set_lines(bufnr, row, row, false, indented)
 
       -- Move cursor to end of inserted block
-      vim.api.nvim_win_set_cursor(0, { row + #indented, #indent })
-      notify.info("iferr: inserted error check")
+      if vim.api.nvim_win_is_valid(winid) and vim.api.nvim_win_get_buf(winid) == bufnr then
+        vim.api.nvim_win_set_cursor(winid, { row + #indented, #indent })
+      end
     end,
   })
 end

@@ -43,7 +43,18 @@ M.config = {
 		direction = "float",
 		persist = true,
 	},
+	-- Warn once (on the first Go buffer) when configured tools are missing.
+	notify_missing = true,
 }
+
+local detected = false
+local function detect_once()
+	if detected then
+		return
+	end
+	detected = true
+	require("gotools.utils.detect").validate_all(M.config.tools)
+end
 
 function M.setup(opts)
 	M.config = vim.tbl_deep_extend("force", M.config, opts or {})
@@ -53,24 +64,20 @@ function M.setup(opts)
 	require("gotools.ui.highlights").setup()
 	require("gotools.commands").setup()
 
-	-- Periodic window cleanup
-	local cleanup_timer = vim.uv.new_timer()
-	cleanup_timer:start(
-		60000,
-		60000,
-		vim.schedule_wrap(function()
-			require("gotools.state").cleanup_wins()
-		end)
-	)
-
 	-- Lazy tool detection on first Go buffer
 	local group = vim.api.nvim_create_augroup("GotoolsDetect", { clear = true })
+	if vim.bo.filetype == "go" then
+		-- Loaded lazily from a Go buffer (e.g. lazy.nvim `ft = "go"`): the
+		-- FileType event already fired, so check now.
+		vim.schedule(detect_once)
+		return
+	end
 	vim.api.nvim_create_autocmd("FileType", {
 		group = group,
 		pattern = "go",
 		once = true,
 		callback = function()
-			require("gotools.utils.detect").validate_all(M.config.tools)
+			detect_once()
 		end,
 	})
 end

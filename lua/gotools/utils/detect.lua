@@ -13,59 +13,84 @@ function M.has_bin(bin)
 	return vim.fn.executable(bin) == 1
 end
 
----Try to extract version string from a binary asynchronously
+---Read a Go binary's module version from its embedded build info
+---(`go version -m`), which works for every `go install`ed tool.
 ---@param bin string
 ---@param callback fun(version: string|nil)
 function M.get_version_async(bin, callback)
+	local path = vim.fn.exepath(bin)
+	if path == "" then
+		callback(nil)
+		return
+	end
 	job.run({
-		cmd = { bin, "version" },
+		cmd = { "go", "version", "-m", path },
 		on_exit = function(code, stdout, _)
-			if code == 0 and stdout ~= "" then
-				local ver = stdout:match("(%d+%.%d+[%.%d]*)")
-				if ver then
-					callback(ver)
-					return
-				end
+			if code ~= 0 then
+				callback(nil)
+				return
 			end
-			-- Try --version
-			job.run({
-				cmd = { bin, "--version" },
-				on_exit = function(c2, s2, _)
-					if c2 == 0 and s2 ~= "" then
-						callback(s2:match("(%d+%.%d+[%.%d]*)"))
-					else
-						callback(nil)
-					end
-				end,
-			})
+			local ver = stdout:match("\n%s*mod%s+%S+%s+(%S+)")
+			if ver == "(devel)" then
+				ver = nil
+			end
+			callback(ver and ver:gsub("^v", "") or nil)
 		end,
 	})
 end
 
----Validate all configured tools and update state
+---Validate all configured tools and update state. Cheap: only PATH lookups,
+---no processes are spawned. Missing tools are reported with one notification
+---(see `:GotoolsInstall`) instead of a focus-stealing popup.
 ---@param tools_cfg table
-function M.validate_all(tools_cfg)
+---@param opts? { quiet?: boolean }
+---@return { name: string, cfg: table }[] missing
+function M.validate_all(tools_cfg, opts)
+	opts = opts or {}
 	local missing = {}
-	local pending = 0
-
 	for name, cfg in pairs(tools_cfg) do
 		if M.has_bin(cfg.bin) then
-			pending = pending + 1
-			M.get_version_async(cfg.bin, function(ver)
-				state.set_tool_status(name, "ok", ver)
-				pending = pending - 1
-			end)
+			if not state.tool_ok(name) then
+				state.set_tool_status(name, "ok")
+			end
 		else
 			state.set_tool_status(name, "missing")
 			table.insert(missing, { name = name, cfg = cfg })
 		end
 	end
+	table.sort(missing, function(a, b)
+		return a.name < b.name
+	end)
 
-	-- Wait for versions quietly or just notify missing
-	if #missing > 0 then
-		vim.schedule(function()
-			notify.missing_tools(missing)
-		end)
+	local config = state.get("config") or {}
+	if #missing > 0 and not opts.quiet and config.notify_missing ~= false then
+		local names = vim.tbl_map(function(m)
+			return m.name
+		end, missing)
+		notify.warn(("missing tools: %s — run :GotoolsInstall"):format(table.concat(names, ", ")))
+	end
+	return missing
+end
+
+---Fetch versions for every available tool (used by the status dashboard).
+---@param tools_cfg table
+---@param on_done fun()
+function M.fetch_versions(tools_cfg, on_done)
+	local pending = 0
+	for name, cfg in pairs(tools_cfg) do
+		if M.has_bin(cfg.bin) and not state.tool_version(name) then
+			pending = pending + 1
+			M.get_version_async(cfg.bin, function(ver)
+				state.set_tool_status(name, "ok", ver)
+				pending = pending - 1
+				if pending == 0 then
+					on_done()
+				end
+			end)
+		end
+	end
+	if pending == 0 then
+		on_done()
 	end
 end
 
@@ -83,10 +108,7 @@ function M.require_tool(name)
 		notify.missing_tools({ { name = name, cfg = cfg } })
 		return false
 	end
-	-- Re-validate asynchronously
-	M.get_version_async(cfg.bin, function(ver)
-		state.set_tool_status(name, "ok", ver)
-	end)
+	state.set_tool_status(name, "ok")
 	return true
 end
 
@@ -138,19 +160,79 @@ function M.package_of(bufnr)
 	if file_dir ~= root_norm and file_dir:sub(1, #root_norm) == root_norm then
 		rel = file_dir:sub(#root_norm + 2)
 	end
-	-- Read module name from go.mod
-	local mod_file = vim.fs.joinpath(root_norm, "go.mod")
-	local f = io.open(mod_file, "r")
-	if not f then
-		return rel == "" and "." or "./" .. rel
-	end
-	local mod_line = f:read("*l")
-	f:close()
-	local mod_name = mod_line and mod_line:match("^module%s+(%S+)")
+	local mod_name = M.module_name(root_norm)
 	if not mod_name or mod_name == "main" then
 		return rel == "" and "." or "./" .. rel
 	end
 	return mod_name .. (rel ~= "" and "/" .. rel or "")
+end
+
+---Read the module path from go.mod at a given root
+---@param root string
+---@return string|nil
+function M.module_name(root)
+	local f = io.open(vim.fs.joinpath(root, "go.mod"), "r")
+	if not f then
+		return nil
+	end
+	for line in f:lines() do
+		local name = line:match("^%s*module%s+\"?([^%s\"]+)")
+		if name then
+			f:close()
+			return name
+		end
+	end
+	f:close()
+	return nil
+end
+
+---Directory of a package given its import path (as reported by `go test -json`).
+---@param root string module root
+---@param import_path string|nil
+---@return string
+function M.package_dir(root, import_path)
+	if not import_path or import_path == "" or import_path == "." then
+		return root
+	end
+	import_path = import_path:gsub("%s*%[.*%]$", "") -- "pkg [pkg.test]" -> "pkg"
+	local mod = M.module_name(root)
+	if mod and import_path == mod then
+		return root
+	end
+	if mod and import_path:sub(1, #mod + 1) == mod .. "/" then
+		return vim.fs.joinpath(root, import_path:sub(#mod + 2))
+	end
+	if import_path:match("^%./") then
+		return vim.fs.joinpath(root, import_path:sub(3))
+	end
+	return root
+end
+
+local function is_abs(path)
+	return path:match("^%a:[\\/]") ~= nil or path:match("^[\\/]") ~= nil
+end
+
+---Parse a compiler / vet / test location such as
+---  "./pkg/a.go:12:5: undefined: x", "    a_test.go:6: boom", "C:\\x\\a.go:3: msg"
+---@param line string
+---@param base string directory relative paths are resolved against
+---@return { filename: string, lnum: integer, col: integer|nil, text: string }|nil
+function M.parse_loc(line, base)
+	local path, lnum, rest = line:match("^%s*(%a:[\\/][^:]-%.go):(%d+):?(.*)$")
+	if not path then
+		path, lnum, rest = line:match("^%s*([^:%s][^:]-%.go):(%d+):?(.*)$")
+	end
+	if not path then
+		return nil
+	end
+	local col, msg = rest:match("^(%d+):%s*(.*)$")
+	if not col then
+		msg = rest:gsub("^%s*", "")
+	end
+	if not is_abs(path) then
+		path = vim.fs.joinpath(base, (path:gsub("^%.[\\/]", "")))
+	end
+	return { filename = vim.fs.normalize(path), lnum = tonumber(lnum), col = tonumber(col), text = msg }
 end
 
 ---Return OS-aware install command string

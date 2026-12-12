@@ -1,51 +1,51 @@
 -- lua/gotools/ui/highlights.lua
+-- Every group links to a standard highlight group so the UI follows the
+-- active colorscheme, and is defined with `default = true` so users (or
+-- colorschemes) can override any Gotools* group.
 local M = {}
 
 local groups = {
   GotoolsTitle         = { link = "Title" },
   GotoolsBorder        = { link = "FloatBorder" },
-  GotoolsHeader        = { bold = true, fg = "#7DCFFF" },
-  GotoolsSubHeader     = { fg = "#73DACA" },
-  GotoolsOk            = { fg = "#9ECE6A" },
-  GotoolsWarn          = { fg = "#E0AF68" },
-  GotoolsError         = { fg = "#F7768E" },
-  GotoolsInfo          = { fg = "#7AA2F7" },
+  GotoolsHeader        = { link = "Function" },
+  GotoolsSubHeader     = { link = "Type" },
+  GotoolsOk            = { link = "DiagnosticOk" },
+  GotoolsWarn          = { link = "DiagnosticWarn" },
+  GotoolsError         = { link = "DiagnosticError" },
+  GotoolsInfo          = { link = "DiagnosticInfo" },
   GotoolsDim           = { link = "Comment" },
-  GotoolsSelected      = { link = "Visual" },
-  GotoolsTestPass      = { fg = "#9ECE6A", bold = true },
-  GotoolsTestFail      = { fg = "#F7768E", bold = true },
-  GotoolsTestSkip      = { fg = "#E0AF68" },
-  GotoolsTestRun       = { fg = "#7AA2F7" },
-  GotoolsVulnCritical  = { fg = "#FF0000", bold = true },
-  GotoolsVulnHigh      = { fg = "#F7768E", bold = true },
-  GotoolsVulnMedium    = { fg = "#E0AF68" },
-  GotoolsVulnLow       = { fg = "#9ECE6A" },
+  GotoolsSelected      = { link = "CursorLine" },
+  GotoolsTestPass      = { link = "DiagnosticOk" },
+  GotoolsTestFail      = { link = "DiagnosticError" },
+  GotoolsTestSkip      = { link = "DiagnosticWarn" },
+  GotoolsTestRun       = { link = "DiagnosticInfo" },
+  GotoolsVulnCritical  = { link = "ErrorMsg" },
+  GotoolsVulnHigh      = { link = "DiagnosticError" },
+  GotoolsVulnMedium    = { link = "DiagnosticWarn" },
+  GotoolsVulnLow       = { link = "DiagnosticHint" },
   GotoolsDiffAdd       = { link = "DiffAdd" },
   GotoolsDiffDel       = { link = "DiffDelete" },
   GotoolsDiffChange    = { link = "DiffChange" },
-  GotoolsStatusOk      = { fg = "#9ECE6A" },
-  GotoolsStatusMissing = { fg = "#F7768E" },
-  GotoolsKey           = { fg = "#BB9AF7" },
-  GotoolsValue         = { fg = "#E0AF68" },
-  GotoolsPrefix        = { fg = "#7DCFFF", bold = true },
-  GotoolsSpinner       = { fg = "#7AA2F7", bold = true },
+  GotoolsStatusOk      = { link = "DiagnosticOk" },
+  GotoolsStatusMissing = { link = "DiagnosticError" },
+  GotoolsKey           = { link = "Special" },
+  GotoolsValue         = { link = "String" },
+  GotoolsPrefix        = { link = "Identifier" },
+  GotoolsSpinner       = { link = "DiagnosticInfo" },
 }
 
-function M.setup()
+local function apply()
   for name, opts in pairs(groups) do
-    -- Don't override if already defined by colorscheme/user
-    if not pcall(vim.api.nvim_get_hl, 0, { name = name }) then
-      vim.api.nvim_set_hl(0, name, opts)
-    else
-      -- Always re-apply to handle colorscheme changes
-      vim.api.nvim_set_hl(0, name, opts)
-    end
+    vim.api.nvim_set_hl(0, name, vim.tbl_extend("force", opts, { default = true }))
   end
+end
 
-  -- Re-apply on colorscheme change
+function M.setup()
+  apply()
+  -- `:colorscheme` runs `:hi clear`, which drops our default links.
   vim.api.nvim_create_autocmd("ColorScheme", {
     group    = vim.api.nvim_create_augroup("GotoolsHL", { clear = true }),
-    callback = M.setup,
+    callback = apply,
   })
 end
 

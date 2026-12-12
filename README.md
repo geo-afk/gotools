@@ -19,7 +19,11 @@ A production-quality Golang tooling suite for Neovim 0.12+ that unifies the Go d
 
 - Neovim 0.12+
 - Go toolchain (`go` in PATH)
-- Optional external tools (auto-detected, install prompts provided)
+- Optional external tools (auto-detected; `:GotoolsInstall` installs missing ones)
+- Recommended: `gopls` attached to Go buffers (used for `:GoFillStruct`,
+  `:GoFillSwitch` and `:GoImports`; the standalone CLIs are used as a fallback)
+
+Run `:checkhealth gotools` to verify your setup.
 
 ## Installation
 
@@ -48,32 +52,24 @@ require("gotools").setup({
   ui = {
     border       = "rounded",   -- any nvim border style
     blend        = 10,          -- winblend 0-100
-    width_ratio  = 0.8,
-    height_ratio = 0.8,
-    preview_ratio= 0.45,        -- right pane fraction in split views
+    width_ratio  = 0.6,         -- default float size (panels may override)
+    height_ratio = 0.6,
   },
   gotests = {
     template_dir = nil,   -- custom gotests template directory
     named_return = false,
     parallel     = false,
-    subtests     = true,
-  },
-  gotestsum = {
-    format      = "testname",   -- gotestsum --format value
-    rerun_fails = 1,
+    subtests     = true,  -- false passes -nosubtests
   },
   gomodifytags = {
     transform       = "snakecase",  -- tag naming transform
     skip_unexported = false,
   },
-  keymaps = {
-    enable = true,
-    prefix = "<leader>h",
-  },
   terminal = {
     direction = "float",   -- "float"|"split"|"vsplit"
-    persist   = true,
+    persist   = true,      -- reuse one terminal per command
   },
+  notify_missing = true,   -- warn once when configured tools are missing
 })
 ```
 
@@ -84,6 +80,8 @@ require("gotools").setup({
 | Command          | Description                      |
 | ---------------- | -------------------------------- |
 | `:GotoolsStatus` | Show tool availability dashboard |
+| `:GotoolsInstall` | Install missing tools           |
+| `:checkhealth gotools` | Full setup report          |
 
 ### Test Generation (gotests)
 
@@ -98,7 +96,7 @@ require("gotools").setup({
 | Command          | Description                              |
 | ---------------- | ---------------------------------------- |
 | `:GoTest [pkg]`  | Run tests with live UI (default `./...`) |
-| `:GoTestFunc`    | Run test function under cursor           |
+| `:GoTestFunc`    | Run test/benchmark under cursor (exact match) |
 | `:GoTestAll`     | Run all tests                            |
 | `:GoTestHistory` | View past test run history               |
 
@@ -117,13 +115,13 @@ require("gotools").setup({
 | --------------------- | ------------------------------------- |
 | `:GoBuild [pkg]`      | `go build`                            |
 | `:GoRun [args]`       | `go run` current file                 |
-| `:GoRunPkg`           | `go run` current package              |
+| `:GoRunPkg [args]`    | `go run` current package              |
 | `:GoTestNative [pkg]` | `go test` in terminal                 |
 | `:GoTestFuncNative`   | `go test -run FuncName`               |
 | `:GoModTidy`          | `go mod tidy`                         |
 | `:GoModVendor`        | `go mod vendor`                       |
 | `:GoGenerate [pkg]`   | `go generate`                         |
-| `:GoFmt`              | `gofmt` current file                  |
+| `:GoFmt`              | `gofmt` current buffer (unsaved edits are kept) |
 | `:GoImports`          | Organize imports (gopls or goimports) |
 | `:GoDoc [pkg]`        | `go doc`                              |
 | `:GoVet [pkg]`        | `go vet`                              |
@@ -152,22 +150,53 @@ Most panels share these keys:
 | `a` / `r`     | Accept / Reject (in diff views) |
 | `R`           | Re-run / Re-scan                |
 
+Each panel shows its keys in the bottom border.
+
 ### Test Panel
 
-| Key    | Action                  |
-| ------ | ----------------------- |
-| `f`    | Rerun only failed tests |
-| `<CR>` | Show test output        |
+| Key     | Action                                        |
+| ------- | --------------------------------------------- |
+| `<CR>`  | Show output of the test / package under cursor |
+| `r`     | Rerun                                         |
+| `f`     | Rerun only failed tests                       |
+| `o`     | Send failure locations to quickfix            |
+| `<C-c>` | Stop the running tests                        |
+
+Failures are also written to the quickfix list (`:copen`) when a run fails.
+
+### Test History (`:GoTestHistory`)
+
+| Key         | Action                                  |
+| ----------- | --------------------------------------- |
+| `<CR>`      | Show output of a run or test            |
+| `r`         | Rerun the run (or the test) under cursor |
+| `f`         | Rerun that run's failed tests           |
+| `]]` / `[[` | Next / previous run                     |
+
+### Vulnerability Panel
+
+Findings are grouped the way govulncheck classifies them: **called** (your
+code reaches the vulnerable symbol), **imported**, and **required**.
+
+| Key    | Action                                              |
+| ------ | --------------------------------------------------- |
+| `<CR>` | Details: summary, fixed version, call paths (jump)  |
+| `Q`    | Send call sites to quickfix                         |
+| `r`    | Rescan                                              |
 
 ### Tag Editor
 
 | Key       | Action                     |
 | --------- | -------------------------- |
 | `a`       | Mark tag as "add"          |
-| `r`       | Mark tag as "remove"       |
+| `d` / `x` | Mark tag as "remove"       |
 | `n`       | Clear tag selection        |
 | `<Space>` | Cycle: none → add → remove |
-| `←` / `→` | Change transform style     |
+| `h` / `l` | Change transform style     |
+| `<CR>`    | Preview & apply (adds the tag under cursor if none marked) |
+
+The struct under the cursor is used (nested and generic structs work), and
+unsaved buffer changes are respected.
 
 ### Install Panel
 
@@ -183,13 +212,18 @@ lua/gotools/
 ├── init.lua              # Setup & public API
 ├── state.lua             # Centralized state store
 ├── commands.lua          # User command registration
+├── health.lua            # :checkhealth gotools
 ├── async/
 │   └── job.lua           # vim.system wrapper (non-blocking)
+├── utils/
+│   ├── detect.lua        # tool/module detection, location parsing
+│   └── buf.lua           # offsets, overlays, minimal buffer updates
 ├── adapters/
 │   ├── gotests.lua       # gotests integration
-│   ├── gotestsum.lua     # gotestsum streaming runner
+│   ├── gotestsum.lua     # streaming `go test -json` runner
 │   ├── gomodifytags.lua  # Interactive tag editor
 │   ├── iferr.lua         # Error handling insertion
+│   ├── fill.lua          # fillstruct/fillswitch (gopls, CLI fallback)
 │   ├── fillstruct.lua    # Struct literal filler
 │   ├── fillswitch.lua    # Switch case filler
 │   ├── govulncheck.lua   # Vulnerability scanner

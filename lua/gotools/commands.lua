@@ -1,11 +1,57 @@
 -- lua/gotools/commands.lua
 local M = {}
 
-_G.package_doc_complete = function(ArgLead, CmdLine, CursorPos)
-	local stdlib = { "fmt", "os", "io", "strings", "time", "math", "net/http", "encoding/json", "context" }
+local function filter(list, lead)
 	return vim.tbl_filter(function(s)
-		return s:sub(1, #ArgLead) == ArgLead
-	end, stdlib)
+		return s:sub(1, #lead) == lead
+	end, list)
+end
+
+local SKIP_DIRS = { vendor = true, testdata = true, node_modules = true }
+
+---Package directories of the current module: ".", "./...", "./x", "./x/..."
+---Scans the filesystem (bounded depth), skipping vendor/testdata/hidden dirs.
+local function module_packages()
+	local detect = require("gotools.utils.detect")
+	local root = detect.find_module_root(vim.api.nvim_buf_get_name(0)) or vim.uv.cwd()
+	local out = { "./...", "." }
+	local seen = {}
+	for name, typ in vim.fs.dir(root, {
+		depth = 6,
+		skip = function(dir)
+			local base = vim.fs.basename(dir)
+			return not (SKIP_DIRS[base] or base:sub(1, 1) == "." or base:sub(1, 1) == "_")
+		end,
+	}) do
+		if typ == "file" and name:match("%.go$") then
+			local dir = vim.fs.dirname(name)
+			if dir ~= "." and not seen[dir] then
+				seen[dir] = true
+				local rel = "./" .. dir:gsub("\\", "/")
+				table.insert(out, rel)
+				table.insert(out, rel .. "/...")
+			end
+		end
+	end
+	table.sort(out)
+	return out
+end
+
+local function complete_pkg(lead)
+	return filter(module_packages(), lead)
+end
+
+local std_cache
+local function complete_doc(lead)
+	if not std_cache then
+		local code, stdout = require("gotools.async.job").run_sync({ "go", "list", "std" })
+		std_cache = code == 0 and vim.split(stdout, "\n", { trimempty = true }) or {}
+		std_cache = vim.tbl_filter(function(p)
+			return not p:match("internal") and not p:match("^vendor/")
+		end, std_cache)
+	end
+	local list = vim.list_extend(vim.deepcopy(std_cache), module_packages())
+	return filter(list, lead)
 end
 
 function M.setup()
@@ -15,23 +61,21 @@ function M.setup()
 			fn,
 			vim.tbl_extend("force", {
 				desc = desc,
-				nargs = "?",
+				nargs = 0,
 			}, opts or {})
 		)
-	end
-
-	-- Helper for package completion
-	local function complete_pkg(ArgLead, CmdLine, CursorPos)
-		local pkgs = { "./...", "./pkg/...", "main.go" } -- Basic example
-		return vim.tbl_filter(function(s)
-			return s:sub(1, #ArgLead) == ArgLead
-		end, pkgs)
 	end
 
 	-- ── Status ──────────────────────────────────────────────────────────────────
 	cmd("GotoolsStatus", function()
 		require("gotools.ui.notify").status_dashboard()
 	end, "Show gotools tool status")
+
+	cmd("GotoolsInstall", function()
+		local cfg = require("gotools.state").get("config")
+		local missing = require("gotools.utils.detect").validate_all(cfg.tools, { quiet = true })
+		require("gotools.ui.notify").missing_tools(missing)
+	end, "Install missing Go tools")
 
 	-- ── gotests ──────────────────────────────────────────────────────────────────
 	cmd("GoTestGenFile", function()
@@ -48,9 +92,9 @@ function M.setup()
 
 	-- ── gotestsum ────────────────────────────────────────────────────────────────
 	cmd("GoTest", function(args)
-		local pkg = args.args ~= "" and args.args or "./..."
+		local pkg = args.args ~= "" and args.args or nil
 		require("gotools.adapters.gotestsum").run({ pkg = pkg, verbose = true })
-	end, "Run tests with gotestsum UI", { nargs = "?", complete = complete_pkg })
+	end, "Run tests with go test UI", { nargs = "?", complete = complete_pkg })
 
 	cmd("GoTestFunc", function()
 		local bufnr = vim.api.nvim_get_current_buf()
@@ -66,7 +110,7 @@ function M.setup()
 	end, "Run test function under cursor")
 
 	cmd("GoTestAll", function()
-		require("gotools.adapters.gotestsum").run({ pkg = "./...", verbose = true })
+		require("gotools.adapters.gotestsum").run({ verbose = true })
 	end, "Run all tests")
 
 	cmd("GoTestHistory", function()
@@ -102,17 +146,15 @@ function M.setup()
 	cmd("GoBuild", function(args)
 		local tc = require("gotools.adapters.toolchain")
 		tc.build(nil, args.args ~= "" and args.args or nil)
-	end, "go build", { nargs = "?", complete = "file" })
+	end, "go build", { nargs = "?", complete = complete_pkg })
 
 	cmd("GoRun", function(args)
-		local tc = require("gotools.adapters.toolchain")
-		local extra = args.args ~= "" and vim.split(args.args, " ") or nil
-		tc.run(nil, extra)
-	end, "go run current file", { nargs = "?", complete = "file" })
+		require("gotools.adapters.toolchain").run(nil, args.fargs)
+	end, "go run current file [args]", { nargs = "*", complete = "file" })
 
-	cmd("GoRunPkg", function()
-		require("gotools.adapters.toolchain").run_pkg()
-	end, "go run current package")
+	cmd("GoRunPkg", function(args)
+		require("gotools.adapters.toolchain").run_pkg(nil, args.fargs)
+	end, "go run current package [args]", { nargs = "*", complete = "file" })
 
 	cmd("GoTestNative", function(args)
 		local tc = require("gotools.adapters.toolchain")
@@ -148,7 +190,7 @@ function M.setup()
 	cmd("GoDoc", function(args)
 		local pkg = args.args ~= "" and args.args or nil
 		require("gotools.adapters.toolchain").doc(pkg)
-	end, "go doc", { nargs = "?", complete = "customlist,v:lua.package_doc_complete" }) -- Simplified
+	end, "go doc", { nargs = "?", complete = complete_doc })
 
 	cmd("GoVet", function(args)
 		local pkg = args.args ~= "" and args.args or "./..."

@@ -19,6 +19,9 @@ function M.start(msg)
 
   timer:start(0, 100, vim.schedule_wrap(function()
     if not _active[id] then return end
+    -- Don't clobber the command line while the user is typing in it.
+    local mode = vim.api.nvim_get_mode().mode
+    if mode:sub(1, 1) == "c" or mode == "r?" then return end
     local icon = FRAMES[frame]
     frame = (frame % #FRAMES) + 1
     
