@@ -35,6 +35,10 @@ function M.set_tool_status(name, status, version)
   if version then _state.tool_versions[name] = version end
 end
 
+function M.clear_tool_versions()
+  _state.tool_versions = {}
+end
+
 function M.tool_version(name)
   return _state.tool_versions[name]
 end
@@ -58,6 +62,15 @@ function M.push_win(win_id)
     if w == win_id then return end
   end
   table.insert(_state.win_stack, win_id)
+end
+
+function M.remove_win(win_id)
+  for i, w in ipairs(_state.win_stack) do
+    if w == win_id then
+      table.remove(_state.win_stack, i)
+      return
+    end
+  end
 end
 
 function M.pop_win()

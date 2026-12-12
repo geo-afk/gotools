@@ -20,15 +20,14 @@ end
 ---@param bufnr? integer
 function M.run_in_term(args, title, bufnr)
   local t = title or ("go " .. args[1])
-  local cmd = table.concat(vim.list_extend({ "go" }, args), " ")
-  -- Use title as the key so different commands (build, run, test…) each get
-  -- their own persistent terminal window rather than sharing one slot.
+  -- argv list: no shell, so paths with spaces / special chars just work.
+  local cmd = vim.list_extend({ "go" }, args)
+  -- Each command (build, run, test…) gets its own persistent terminal slot.
   local key = "go_tc_" .. t:gsub("%W", "_"):lower()
   term.run_in_term(cmd, t, {
-    key       = key,
-    persist   = true,
-    cwd       = cwd(bufnr),
-    direction = "float",
+    key     = key,
+    persist = true,
+    cwd     = cwd(bufnr),
   })
 end
 
@@ -43,14 +42,19 @@ end
 
 function M.run(bufnr, args)
   local file = vim.api.nvim_buf_get_name(bufnr or 0)
-  local extra = args and (" " .. table.concat(args, " ")) or ""
-  M.run_in_term({ "run", file .. extra }, "go run", bufnr)
+  if not file:match("%.go$") then
+    notify.warn("go run: current buffer is not a Go file")
+    return
+  end
+  local cmd = { "run", file }
+  vim.list_extend(cmd, args or {})
+  M.run_in_term(cmd, "go run", bufnr)
 end
 
 function M.run_pkg(bufnr, args)
-  local pkg   = detect.package_of(bufnr or 0)
-  local extra = args and (" " .. table.concat(args, " ")) or ""
-  M.run_in_term({ "run", pkg .. extra }, "go run pkg", bufnr)
+  local cmd = { "run", detect.package_rel(bufnr or 0) }
+  vim.list_extend(cmd, args or {})
+  M.run_in_term(cmd, "go run pkg", bufnr)
 end
 
 -- ─── Test ─────────────────────────────────────────────────────────────────────
@@ -98,62 +102,68 @@ end
 
 -- ─── Fmt ─────────────────────────────────────────────────────────────────────
 
-function M.fmt(bufnr)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
-  local file = vim.api.nvim_buf_get_name(bufnr)
-  if not file:match("%.go$") then return end
-
-  local orig = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local stdout = {}
+---Pipe the buffer through a formatter (stdin → stdout) and apply only the
+---changed hunks. Works on unsaved buffers; never touches the file on disk.
+---@param cmd string[]
+---@param bufnr integer
+---@param label string
+local function format_buf(cmd, bufnr, label)
+  local bufutil = require("gotools.utils.buf")
+  local valid = bufutil.guard(bufnr)
   job.run({
-    cmd      = { "gofmt", file },
-    on_stdout= function(l) table.insert(stdout, l) end,
-    on_exit  = function(code, _, stderr)
+    cmd   = cmd,
+    cwd   = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(bufnr), ":h"),
+    stdin = bufutil.text(bufnr),
+    on_exit = function(code, stdout, stderr)
       if code ~= 0 then
-        notify.error("gofmt: " .. stderr)
+        notify.error(label .. ": " .. vim.trim(stderr))
         return
       end
-      -- Apply in-place quietly
-      if #stdout > 0 then
-        vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, stdout)
+      if not valid() then
+        notify.warn(label .. ": buffer changed while formatting, skipped")
+        return
+      end
+      local lines = vim.split(stdout, "\n", { plain = true })
+      if lines[#lines] == "" then table.remove(lines) end
+      if #lines > 0 then
+        bufutil.apply_lines(bufnr, lines)
       end
     end,
   })
 end
 
+function M.fmt(bufnr)
+  bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
+  if not vim.api.nvim_buf_get_name(bufnr):match("%.go$") then return end
+  format_buf({ "gofmt" }, bufnr, "gofmt")
+end
+
 -- ─── Imports ─────────────────────────────────────────────────────────────────
 
 function M.organize_imports(bufnr)
-  -- Delegate to gopls if available
-  local clients = vim.lsp.get_clients({ bufnr = bufnr or 0, name = "gopls" })
-  if #clients > 0 then
-    local params = vim.lsp.util.make_range_params()
-    params.context = { only = { "source.organizeImports" } }
-    local results = vim.lsp.buf_request_sync(bufnr or 0, "textDocument/codeAction", params, 3000)
-    if results then
-      for _, res in pairs(results) do
-        for _, action in pairs(res.result or {}) do
-          if action.edit then
-            vim.lsp.util.apply_workspace_edit(action.edit, "utf-8")
-          end
+  bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
+  local client = vim.lsp.get_clients({ bufnr = bufnr, name = "gopls" })[1]
+  if client then
+    local win_id = vim.fn.bufwinid(bufnr)
+    local params = vim.lsp.util.make_range_params(win_id ~= -1 and win_id or 0, client.offset_encoding)
+    params.context = { only = { "source.organizeImports" }, diagnostics = {} }
+    client:request("textDocument/codeAction", params, function(err, actions)
+      if err then
+        notify.error("organize imports: " .. (err.message or "gopls error"))
+        return
+      end
+      for _, action in ipairs(actions or {}) do
+        if action.edit then
+          vim.lsp.util.apply_workspace_edit(action.edit, client.offset_encoding)
+        elseif type(action.command) == "table" then
+          client:exec_cmd(action.command, { bufnr = bufnr })
         end
       end
-    end
+    end, bufnr)
     return
   end
-  -- Fallback: goimports
   if vim.fn.executable("goimports") == 1 then
-    local file   = vim.api.nvim_buf_get_name(bufnr or 0)
-    local stdout = {}
-    job.run({
-      cmd      = { "goimports", file },
-      on_stdout= function(l) table.insert(stdout, l) end,
-      on_exit  = function(code, _, _)
-        if code == 0 and #stdout > 0 then
-          vim.api.nvim_buf_set_lines(bufnr or 0, 0, -1, false, stdout)
-        end
-      end,
-    })
+    format_buf({ "goimports", "-srcdir", vim.api.nvim_buf_get_name(bufnr) }, bufnr, "goimports")
   else
     M.fmt(bufnr)
   end
@@ -171,18 +181,17 @@ function M.doc(pkg)
     return
   end
 
-  local lines  = {}
   local sid    = spinner.start("go doc: " .. pkg)
   job.run({
     cmd      = { "go", "doc", pkg },
-    on_stdout= function(l) table.insert(lines, l) end,
-    on_exit  = function(code, _, stderr)
+    cwd      = cwd(0),
+    on_exit  = function(code, stdout, stderr)
       spinner.stop(sid)
       if code ~= 0 then
-        notify.error("go doc: " .. stderr)
+        notify.error("go doc: " .. vim.trim(stderr))
         return
       end
-      term.show_output(lines, "go doc — " .. pkg)
+      term.show_output(vim.split(stdout, "\n", { plain = true }), "go doc — " .. pkg, nil, "go")
     end,
   })
 end
@@ -192,27 +201,25 @@ end
 function M.vet(bufnr, pkg)
   pkg = pkg or "./..."
   local sid = spinner.start("go vet " .. pkg .. "…")
+  local root = cwd(bufnr)
   job.run({
     cmd     = { "go", "vet", pkg },
-    cwd     = cwd(bufnr),
+    cwd     = root,
     on_exit = function(code, stdout, stderr)
       spinner.stop(sid)
       if code ~= 0 then
         local combined = (stdout ~= "" and stdout or "") .. (stderr ~= "" and "\n" .. stderr or "")
         local qf = {}
         for _, line in ipairs(vim.split(combined, "\n")) do
-          local file, lnum, msg = line:match("^(.+%.go):(%d+):(.+)$")
-          if file then
-            table.insert(qf, {
-              filename = file,
-              lnum     = tonumber(lnum),
-              text     = msg:gsub("^%s+", ""),
-            })
+          local loc = detect.parse_loc(line, root)
+          if loc then
+            loc.type = "W"
+            table.insert(qf, loc)
           end
         end
 
         if #qf > 0 then
-          vim.fn.setqflist(qf)
+          vim.fn.setqflist({}, " ", { title = "go vet " .. pkg, items = qf })
           notify.warn("go vet: issues found — :copen")
           vim.cmd("copen")
         else
@@ -221,6 +228,7 @@ function M.vet(bufnr, pkg)
           term.show_output(lines, "go vet output")
         end
       else
+        vim.fn.setqflist({}, " ", { title = "go vet " .. pkg, items = {} })
         notify.info("go vet: clean ✓")
       end
     end,

@@ -1,108 +1,53 @@
 -- lua/gotools/ui/diff.lua
--- Generic diff preview + accept/reject UI
+-- Generic diff preview + accept/reject UI, using Neovim's native diff mode
+-- (proper add/change/delete highlighting, folded context, synced scrolling).
 local win = require("gotools.ui.window")
 local M = {}
 
----Show a split float: left=current file, right=proposed change.
+---Show a split float: left=current, right=proposed change.
 ---on_accept receives the new_lines table.
 ---@param original_lines string[]
 ---@param new_lines string[]
 ---@param title string
 ---@param on_accept fun(lines: string[])
-function M.show(original_lines, new_lines, title, on_accept)
+---@param opts? { ft?: string, left_label?: string, right_label?: string }
+function M.show(original_lines, new_lines, title, on_accept, opts)
+  opts = opts or {}
+  local ft = opts.ft or "go"
   local panes = win.open_split_float(" " .. title .. " ", {
-    left_ft  = "go",
-    right_ft = "go",
+    left_ft  = ft,
+    right_ft = ft,
     w_ratio  = 0.9,
     h_ratio  = 0.8,
+    footer   = " <CR>/a accept · r/q reject · <Tab> switch pane · ]c/[c next/prev change ",
   })
 
-  -- Left: original
-  local orig_display = { "── Original ──", "" }
-  vim.list_extend(orig_display, original_lines)
-  win.set_lines(panes.left_buf, orig_display)
+  win.set_lines(panes.left_buf, #original_lines > 0 and original_lines or { "" })
+  win.set_lines(panes.right_buf, new_lines)
 
-  -- Right: proposed with diff highlights
-  local ns  = vim.api.nvim_create_namespace("gotools_diff")
-  local new_display = { "── Proposed ──", "" }
-  vim.list_extend(new_display, new_lines)
+  vim.wo[panes.left_win].winbar  = " " .. (opts.left_label or "Original")
+  vim.wo[panes.right_win].winbar = " " .. (opts.right_label or "Proposed")
 
-  vim.bo[panes.right_buf].modifiable = true
-  vim.api.nvim_buf_set_lines(panes.right_buf, 0, -1, false, new_display)
-  vim.bo[panes.right_buf].modifiable = false
-
-  -- Simple diff highlighting (added/removed)
-  local orig_set = {}
-  for _, l in ipairs(original_lines) do orig_set[l] = true end
-
-  for i, l in ipairs(new_lines) do
-    local lnum = i + 1  -- offset by header lines
-    if not orig_set[l] then
-      vim.api.nvim_buf_add_highlight(panes.right_buf, ns, "GotoolsDiffAdd", lnum, 0, -1)
-    end
+  for _, w in ipairs({ panes.left_win, panes.right_win }) do
+    vim.api.nvim_win_call(w, function() vim.cmd("diffthis") end)
+    vim.wo[w].foldcolumn = "0"
+    vim.wo[w].cursorline = true
   end
+  -- Jump to the first change in the proposed pane.
+  vim.api.nvim_win_call(panes.left_win, function()
+    pcall(vim.cmd, "normal! gg]c")
+  end)
 
-  -- Header hints
-  local hint_lines = {
-    "",
-    "  [<CR> / a]  Accept    [r]  Reject    [q]  Close",
-  }
-  local hint_buf = win.scratch_buf(nil, false)
-  win.set_lines(hint_buf, hint_lines, {
-    { line = 1, col_start = 0, col_end = -1, hl = "GotoolsDim" },
-  })
-
-  local hint_rows = vim.o.lines
-  local hint_win = vim.api.nvim_open_win(hint_buf, false, {
-    relative = "editor",
-    row      = math.floor(hint_rows * 0.8) + 1,
-    col      = math.floor(vim.o.columns * 0.05),
-    width    = math.floor(vim.o.columns * 0.9),
-    height   = 2,
-    style    = "minimal",
-    border   = "none",
-    zindex   = 55,
-  })
-
-  -- Resize handler for hint window
-  local group_hint = vim.api.nvim_create_augroup("GotoolsDiffHintResize_" .. hint_win, { clear = true })
-  vim.api.nvim_create_autocmd("VimResized", {
-    group = group_hint,
-    callback = function()
-      if vim.api.nvim_win_is_valid(hint_win) then
-        local rows = vim.o.lines
-        local cols = vim.o.columns
-        vim.api.nvim_win_set_config(hint_win, {
-          row    = math.floor(rows * 0.8) + 1,
-          col    = math.floor(cols * 0.05),
-          width  = math.floor(cols * 0.9),
-        })
-      else
-        pcall(vim.api.nvim_del_augroup_by_id, group_hint)
-      end
-    end,
-  })
-
-  vim.api.nvim_create_autocmd("WinClosed", {
-    pattern = tostring(hint_win),
-    once = true,
-    callback = function()
-      pcall(vim.api.nvim_del_augroup_by_id, group_hint)
-    end,
-  })
-
-  vim.api.nvim_create_autocmd("WinClosed", {
-    pattern = tostring(panes.left_win),
-    once = true,
-    callback = function()
-      if vim.api.nvim_win_is_valid(hint_win) then
-        vim.api.nvim_win_close(hint_win, true)
-      end
-    end,
-  })
-
+  local closed = false
   local function close_all()
-    for _, w in ipairs({ panes.cont_win, panes.left_win, panes.right_win, hint_win }) do
+    if closed then return end
+    closed = true
+    for _, w in ipairs({ panes.left_win, panes.right_win }) do
+      if vim.api.nvim_win_is_valid(w) then
+        vim.api.nvim_win_call(w, function() pcall(vim.cmd, "diffoff") end)
+      end
+    end
+    for _, w in ipairs({ panes.left_win, panes.right_win, panes.cont_win }) do
       win.close(w)
     end
   end
@@ -120,13 +65,8 @@ function M.show(original_lines, new_lines, title, on_accept)
       ["q"]    = close_all,
       ["<Esc>"]= close_all,
       ["<Tab>"]= function()
-        -- Toggle focus between panes
         local cur = vim.api.nvim_get_current_win()
-        if cur == panes.left_win then
-          vim.api.nvim_set_current_win(panes.right_win)
-        else
-          vim.api.nvim_set_current_win(panes.left_win)
-        end
+        vim.api.nvim_set_current_win(cur == panes.left_win and panes.right_win or panes.left_win)
       end,
     })
   end
