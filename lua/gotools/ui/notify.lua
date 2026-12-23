@@ -17,8 +17,8 @@ function M.error(msg)
   vim.notify(fmt_msg(msg), vim.log.levels.ERROR, { title = "gotools" })
 end
 
----Show a floating panel listing missing tools with one-click install.
----@param missing { name: string, cfg: table }[]
+---Show a floating panel listing missing tools with one-key install.
+---@param missing string[]
 function M.missing_tools(missing)
   if #missing == 0 then
     M.info("all tools are installed ✓")
@@ -26,17 +26,16 @@ function M.missing_tools(missing)
   end
 
   local win_mod = require("gotools.ui.window")
-  local detect  = require("gotools.utils.detect")
+  local tools   = require("gotools.tools")
   local b = win_mod.builder()
 
   b:add("")
-  for _, t in ipairs(missing) do
-    local cmd = detect.install_cmd(t.cfg)
+  for _, name in ipairs(missing) do
     b:add({
       { "  " }, { "✗", "GotoolsError" }, { "  " },
-      { ("%-14s"):format(t.name), "GotoolsWarn" },
-      { "  " }, { cmd, "GotoolsDim" },
-    }, { cmd = cmd, name = t.name })
+      { ("%-14s"):format(name), "GotoolsWarn" },
+      { "  " }, { tools.install_cmd(tools.spec(name)), "GotoolsDim" },
+    }, { name = name })
   end
 
   local buf = win_mod.scratch_buf("gotools_install", false)
@@ -50,35 +49,24 @@ function M.missing_tools(missing)
   })
   pcall(vim.api.nvim_win_set_cursor, win, { 2, 0 })
 
-  local function install_line(lnum)
-    local a = b.meta[lnum]
-    if not a then return end
-    M.info("Installing " .. a.name .. "…")
-    require("gotools.ui.terminal").run_in_term(a.cmd, "Install: " .. a.name, { persist = false })
-  end
-
-  local function install_all()
-    local cmds = {}
-    for _, a in pairs(b.meta) do table.insert(cmds, a.cmd) end
-    -- `;` works in sh, cmd.exe and every PowerShell version; one failure
-    -- doesn't stop the remaining installs.
-    local sep = vim.o.shell:match("cmd") and " & " or "; "
-    M.info("Installing all missing tools…")
-    require("gotools.ui.terminal").run_in_term(table.concat(cmds, sep), "Install: all tools", { persist = false })
+  local function install(names)
+    win_mod.close(win)
+    tools.install(names, function()
+      -- Still something left: back to the list.
+      local left = tools.missing(missing)
+      if #left > 0 then M.missing_tools(left) end
+    end)
   end
 
   win_mod.buf_map(buf, {
     ["<CR>"] = function()
-      install_line(vim.api.nvim_win_get_cursor(win)[1])
+      local a = b.meta[vim.api.nvim_win_get_cursor(win)[1]]
+      if a then install({ a.name }) end
     end,
-    ["I"] = install_all,
+    ["I"] = function() install(missing) end,
     ["q"] = function() win_mod.close(win) end,
     ["<Esc>"] = function() win_mod.close(win) end,
   })
-end
-
-function M.install_prompt(name, cfg)
-  M.missing_tools({ { name = name, cfg = cfg } })
 end
 
 ---Show tool status dashboard
@@ -86,12 +74,12 @@ function M.status_dashboard()
   local state   = require("gotools.state")
   local win_mod = require("gotools.ui.window")
   local detect  = require("gotools.utils.detect")
+  local tools   = require("gotools.tools")
   local cfg     = state.get("config")
-
-  detect.validate_all(cfg.tools, { quiet = true })
 
   local names = vim.tbl_keys(cfg.tools)
   table.sort(names)
+  tools.missing(names)
 
   local buf = win_mod.scratch_buf("gotools_status", false)
 
@@ -131,13 +119,13 @@ function M.status_dashboard()
     ["R"] = function()
       for name in pairs(cfg.tools) do state.set_tool_status(name, nil) end
       state.clear_tool_versions()
-      detect.validate_all(cfg.tools, { quiet = true })
+      tools.missing(names)
       render()
       detect.fetch_versions(cfg.tools, render)
     end,
     ["I"] = function()
       win_mod.close(win)
-      M.missing_tools(detect.validate_all(cfg.tools, { quiet = true }))
+      M.missing_tools(tools.missing(names))
     end,
     ["q"]     = function() win_mod.close(win) end,
     ["<Esc>"] = function() win_mod.close(win) end,

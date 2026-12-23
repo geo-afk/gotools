@@ -9,7 +9,6 @@ local _state = {
   jobs         = {},   -- { [id] = job_handle }
   job_seq      = 0,
   terminals    = {},   -- { [key] = term_obj }
-  test_history = {},   -- list of test run results
   vuln_cache   = {},   -- { [pkg] = vulns }
   win_stack    = {},   -- ordered open windows for focus mgmt
 }
@@ -99,17 +98,6 @@ function M.cleanup_wins()
       i = i + 1
     end
   end
-end
-
-function M.add_test_run(result)
-  table.insert(_state.test_history, 1, result)
-  if #_state.test_history > 50 then
-    table.remove(_state.test_history)
-  end
-end
-
-function M.get_test_history()
-  return vim.deepcopy(_state.test_history)
 end
 
 function M.set_terminal(key, term)

@@ -1,6 +1,6 @@
 -- lua/gotools/adapters/gomodifytags.lua
 local job     = require("gotools.async.job")
-local detect  = require("gotools.utils.detect")
+local tools   = require("gotools.tools")
 local bufutil = require("gotools.utils.buf")
 local diff_ui = require("gotools.ui.diff")
 local win     = require("gotools.ui.window")
@@ -41,10 +41,7 @@ local function build_cmd(file, offset, opts)
   return cmd
 end
 
----Show interactive tag editor UI
-function M.edit_tags()
-  if not detect.require_tool("gomodifytags") then return end
-
+local function edit_tags()
   local bufnr = vim.api.nvim_get_current_buf()
   local file  = bufutil.go_file(bufnr)
   if not file then
@@ -191,6 +188,11 @@ function M.edit_tags()
     ["<Left>"]  = cycle_transform(-1),
     ["h"]       = cycle_transform(-1),
   })
+end
+
+---Show interactive tag editor UI
+function M.edit_tags()
+  tools.ensure("gomodifytags", edit_tags, { at_cursor = true })
 end
 
 return M
