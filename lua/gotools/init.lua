@@ -6,6 +6,9 @@ M.config = {
 		gotests = { bin = "gotests", install = "go install github.com/cweill/gotests/gotests@latest" },
 		gomodifytags = { bin = "gomodifytags", install = "go install github.com/fatih/gomodifytags@latest" },
 		iferr = { bin = "iferr", install = "go install github.com/koron/iferr@latest" },
+		gopls = { bin = "gopls", install = "go install golang.org/x/tools/gopls@latest" },
+		goimports = { bin = "goimports", install = "go install golang.org/x/tools/cmd/goimports@latest" },
+		dlv = { bin = "dlv", install = "go install github.com/go-delve/delve/cmd/dlv@latest" },
 		gotestsum = { bin = "gotestsum", install = "go install gotest.tools/gotestsum@latest" },
 		fillstruct = {
 			bin = "fillstruct",
@@ -30,10 +33,12 @@ M.config = {
 		parallel = false,
 		subtests = true,
 	},
-	gotestsum = {
-		format = "testname",
-		rerun_fails = 1,
-		watch = false,
+	testing = {
+		runner = "gotestsum", -- or "go"
+		go_test_args = { "-v", "-count=1" },
+		summary = true, -- open the neotest summary for :GoTest and :GoTestAll
+		adapter = {}, -- more neotest-golang options
+		neotest = {}, -- neotest.setup() options, unused if you set up neotest yourself
 	},
 	gomodifytags = {
 		transform = "snakecase",
@@ -43,8 +48,9 @@ M.config = {
 		direction = "float",
 		persist = true,
 	},
-	-- Warn once (on the first Go buffer) when configured tools are missing.
-	notify_missing = true,
+	-- Missing tools on the first Go buffer: "ask" to install, "notify", or false.
+	-- Commands always ask when a tool they need is missing.
+	check_on_start = "ask",
 }
 
 local detected = false
@@ -53,7 +59,14 @@ local function detect_once()
 		return
 	end
 	detected = true
-	require("gotools.utils.detect").validate_all(M.config.tools)
+	local function check()
+		vim.schedule(require("gotools.tools").startup_check)
+	end
+	if vim.v.vim_did_enter == 1 then
+		check()
+	else
+		vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = check })
+	end
 end
 
 function M.setup(opts)

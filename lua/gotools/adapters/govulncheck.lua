@@ -6,6 +6,7 @@
 --   required – a vulnerable module is required, package not imported
 local job     = require("gotools.async.job")
 local detect  = require("gotools.utils.detect")
+local tools   = require("gotools.tools")
 local win     = require("gotools.ui.window")
 local spinner = require("gotools.ui.spinner")
 local notify  = require("gotools.ui.notify")
@@ -89,12 +90,8 @@ function M.build_report(objs)
   return list
 end
 
----Run govulncheck and show results panel
----@param pkg? string  default "./..."
-function M.run(pkg)
-  if not detect.require_tool("govulncheck") then return end
-  pkg = pkg or "./..."
-
+---@param pkg string
+local function scan(pkg)
   local bin = state.get("config").tools.govulncheck.bin
   local cwd = detect.find_module_root(vim.api.nvim_buf_get_name(0)) or vim.uv.cwd()
   local sid = spinner.start("govulncheck: scanning " .. pkg .. "…")
@@ -117,6 +114,12 @@ function M.run(pkg)
       M._show_panel(vulns, pkg, cwd)
     end,
   })
+end
+
+---Run govulncheck and show results panel
+---@param pkg? string  default "./..."
+function M.run(pkg)
+  tools.ensure({ "go", "govulncheck" }, function() scan(pkg or "./...") end)
 end
 
 local function trace_lines(trace, cwd)

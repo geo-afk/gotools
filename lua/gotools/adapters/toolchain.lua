@@ -3,6 +3,7 @@
 local job    = require("gotools.async.job")
 local term   = require("gotools.ui.terminal")
 local detect = require("gotools.utils.detect")
+local tools  = require("gotools.tools")
 local notify = require("gotools.ui.notify")
 local spinner= require("gotools.ui.spinner")
 local win    = require("gotools.ui.window")
@@ -24,11 +25,14 @@ function M.run_in_term(args, title, bufnr)
   local cmd = vim.list_extend({ "go" }, args)
   -- Each command (build, run, test…) gets its own persistent terminal slot.
   local key = "go_tc_" .. t:gsub("%W", "_"):lower()
-  term.run_in_term(cmd, t, {
-    key     = key,
-    persist = true,
-    cwd     = cwd(bufnr),
-  })
+  local dir = cwd(bufnr)
+  tools.ensure("go", function()
+    term.run_in_term(cmd, t, {
+      key     = key,
+      persist = true,
+      cwd     = dir,
+    })
+  end)
 end
 
 -- ─── Build ────────────────────────────────────────────────────────────────────
@@ -76,7 +80,10 @@ function M.test_func()
     return
   end
   local pkg = detect.package_rel(bufnr)
-  M.run_in_term({ "test", "-v", "-run", "^" .. func_name .. "$", pkg }, "go test: " .. func_name, bufnr)
+  local pattern = "^" .. func_name .. "$"
+  local args = func_name:match("^Benchmark") and { "test", "-run", "^$", "-bench", pattern, "-benchmem", pkg }
+    or { "test", "-v", "-run", pattern, pkg }
+  M.run_in_term(args, "go test: " .. func_name, bufnr)
 end
 
 -- ─── Mod ─────────────────────────────────────────────────────────────────────
@@ -135,7 +142,7 @@ end
 function M.fmt(bufnr)
   bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
   if not vim.api.nvim_buf_get_name(bufnr):match("%.go$") then return end
-  format_buf({ "gofmt" }, bufnr, "gofmt")
+  tools.ensure("go", function() format_buf({ "gofmt" }, bufnr, "gofmt") end)
 end
 
 -- ─── Imports ─────────────────────────────────────────────────────────────────
@@ -162,16 +169,15 @@ function M.organize_imports(bufnr)
     end, bufnr)
     return
   end
-  if vim.fn.executable("goimports") == 1 then
-    format_buf({ "goimports", "-srcdir", vim.api.nvim_buf_get_name(bufnr) }, bufnr, "goimports")
-  else
-    M.fmt(bufnr)
-  end
+  tools.ensure("goimports", function()
+    local bin = tools.spec("goimports").bin
+    format_buf({ bin, "-srcdir", vim.api.nvim_buf_get_name(bufnr) }, bufnr, "goimports")
+  end, { optional = true, on_decline = function() M.fmt(bufnr) end })
 end
 
 -- ─── Doc ─────────────────────────────────────────────────────────────────────
 
-function M.doc(pkg)
+local function show_doc(pkg)
   if not pkg then
     -- Use word under cursor
     pkg = vim.fn.expand("<cword>")
@@ -196,10 +202,13 @@ function M.doc(pkg)
   })
 end
 
+function M.doc(pkg)
+  tools.ensure("go", function() show_doc(pkg) end, { at_cursor = pkg == nil })
+end
+
 -- ─── Vet ─────────────────────────────────────────────────────────────────────
 
-function M.vet(bufnr, pkg)
-  pkg = pkg or "./..."
+local function vet(bufnr, pkg)
   local sid = spinner.start("go vet " .. pkg .. "…")
   local root = cwd(bufnr)
   job.run({
@@ -233,6 +242,10 @@ function M.vet(bufnr, pkg)
       end
     end,
   })
+end
+
+function M.vet(bufnr, pkg)
+  tools.ensure("go", function() vet(bufnr, pkg or "./...") end)
 end
 
 return M

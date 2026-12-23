@@ -7,7 +7,7 @@
 -- Fallback: the reftools CLIs (`fillstruct` / `fillswitch`), which print a
 -- JSON list of { start, end, code } byte-offset edits.
 local job     = require("gotools.async.job")
-local detect  = require("gotools.utils.detect")
+local tools   = require("gotools.tools")
 local bufutil = require("gotools.utils.buf")
 local notify  = require("gotools.ui.notify")
 local spinner = require("gotools.ui.spinner")
@@ -124,21 +124,23 @@ function M.run(tool)
     return
   end
 
-  local function cli_or_fail()
-    local cfg = require("gotools.state").get("config").tools[tool]
-    if cfg and detect.has_bin(cfg.bin) then
-      via_cli(tool, bufnr, file)
-    else
-      notify.warn(tool .. ": nothing to fill at cursor (gopls offered no action and `"
-        .. (cfg and cfg.bin or tool) .. "` is not installed)")
-    end
+  local function cli()
+    via_cli(tool, bufnr, file)
   end
 
   local client = vim.lsp.get_clients({ bufnr = bufnr, name = "gopls" })[1]
   if client then
-    via_gopls(tool, bufnr, client, cli_or_fail)
+    via_gopls(tool, bufnr, client, function()
+      -- gopls is the better backend: if it has nothing to offer, use the CLI
+      -- when it's there but don't ask to install it.
+      if #tools.missing({ tool }) == 0 then
+        cli()
+      else
+        notify.warn(tool .. ": nothing to fill at cursor")
+      end
+    end)
   else
-    cli_or_fail()
+    tools.ensure(tool, cli, { at_cursor = true })
   end
 end
 

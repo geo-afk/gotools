@@ -7,7 +7,7 @@ A production-quality Golang tooling suite for Neovim 0.12+ that unifies the Go d
 | Tool           | Integration                                    |
 | -------------- | ---------------------------------------------- |
 | `gotests`      | Generate tests with preview/diff UI            |
-| `gotestsum`    | Live-streaming test runner with tree view      |
+| `neotest`      | Run, debug and watch tests (via neotest-golang and `gotestsum`) |
 | `gomodifytags` | Interactive struct tag editor                  |
 | `iferr`        | Smart `if err != nil` insertion                |
 | `fillstruct`   | Fill struct literals with zero values          |
@@ -19,7 +19,13 @@ A production-quality Golang tooling suite for Neovim 0.12+ that unifies the Go d
 
 - Neovim 0.12+
 - Go toolchain (`go` in PATH)
-- Optional external tools (auto-detected; `:GotoolsInstall` installs missing ones)
+- External CLIs are installed for you: when a command needs one that is missing,
+  gotools asks and then runs its install command
+- For testing: [neotest](https://github.com/nvim-neotest/neotest),
+  [neotest-golang](https://github.com/fredrikaverpil/neotest-golang) and an
+  up-to-date Go treesitter parser (`:TSInstall go` from the `main` branch of
+  nvim-treesitter)
+- For debugging tests: nvim-dap and nvim-dap-go
 - Recommended: `gopls` attached to Go buffers (used for `:GoFillStruct`,
   `:GoFillSwitch` and `:GoImports`; the standalone CLIs are used as a fallback)
 
@@ -33,6 +39,15 @@ Run `:checkhealth gotools` to verify your setup.
 {
   "https://github.com/geo-afk/gotools",
   ft = "go",
+  dependencies = {
+    "nvim-neotest/neotest",
+    "nvim-neotest/nvim-nio",
+    "nvim-lua/plenary.nvim",
+    "fredrikaverpil/neotest-golang",
+    { "nvim-treesitter/nvim-treesitter", branch = "main", build = ":TSUpdate go" },
+    -- Only for :GoTestDebug
+    -- "mfussenegger/nvim-dap", "leoluz/nvim-dap-go",
+  },
   config = function()
     require("gotools").setup({
       -- all fields are optional
@@ -69,9 +84,36 @@ require("gotools").setup({
     direction = "float",   -- "float"|"split"|"vsplit"
     persist   = true,      -- reuse one terminal per command
   },
-  notify_missing = true,   -- warn once when configured tools are missing
+  testing = {
+    runner       = "gotestsum",            -- or "go"
+    go_test_args = { "-v", "-count=1" },   -- add "-race" if you have a C compiler
+    summary      = true,   -- open the summary for :GoTest and :GoTestAll
+    adapter      = {},     -- more neotest-golang options
+    neotest      = {},     -- neotest.setup() options (icons, mappings, ...)
+  },
+  check_on_start = "ask",  -- missing tools on the first Go buffer: "ask" to
+                           -- install them, "notify", or false
 })
 ```
+
+If you already call `require("neotest").setup()` yourself, gotools keeps your
+setup and only adds the Go adapter when it isn't there. In that case
+`testing.neotest` is unused, and so are the other adapter options if you
+configured neotest-golang yourself.
+
+### Missing tools
+
+A command that needs a missing CLI asks first, installs it with the command
+shown, and then continues. If you move to another buffer meanwhile, it asks you
+to run the command again instead.
+
+- `gotestsum` and `goimports` have fallbacks (`go test`, `gofmt`). Say no and
+  you aren't asked again in that session.
+- `go` itself is installed with winget or Homebrew. On other systems gotools
+  points to the download page.
+- Tools in Go's bin directory are found even if it isn't on your `PATH`.
+- neotest-golang always runs `gotestsum` by that name, so
+  `tools.gotestsum.bin` has no effect on tests.
 
 ## Commands
 
@@ -91,14 +133,25 @@ require("gotools").setup({
 | `:GoTestGenFile`  | Generate tests for all functions in file |
 | `:GoTestGenWrite` | Generate and write tests without preview |
 
-### Test Running (gotestsum)
+### Test Running (neotest)
 
-| Command          | Description                              |
-| ---------------- | ---------------------------------------- |
-| `:GoTest [pkg]`  | Run tests with live UI (default `./...`) |
-| `:GoTestFunc`    | Run test/benchmark under cursor (exact match) |
-| `:GoTestAll`     | Run all tests                            |
-| `:GoTestHistory` | View past test run history               |
+| Command          | Description                                              |
+| ---------------- | -------------------------------------------------------- |
+| `:GoTest [pkg]`  | Test a package and everything below it (default: module) |
+| `:GoTestAll`     | Test the whole module                                    |
+| `:GoTestFile`    | Test the current file                                    |
+| `:GoTestFunc`    | Run the test or subtest at the cursor                    |
+| `:GoTestLast`    | Repeat the last run                                      |
+| `:GoTestFailed`  | Rerun the tests that failed                              |
+| `:GoTestDebug`   | Debug the test at the cursor                             |
+| `:GoTestWatch`   | Toggle rerunning this file's tests on save (needs gopls) |
+| `:GoTestStop[!]` | Stop the last run (`!`: choose which)                    |
+| `:GoTestSummary` | Toggle the test tree                                     |
+| `:GoTestOutput`  | Output of the test at the cursor                         |
+| `:GoTestPanel`   | Toggle the panel with all test output                    |
+
+neotest-golang doesn't discover benchmarks and fuzz tests. `:GoTestFunc` runs
+those in a terminal.
 
 ### Struct Tools
 
@@ -152,26 +205,21 @@ Most panels share these keys:
 
 Each panel shows its keys in the bottom border.
 
-### Test Panel
+### Test Summary (`:GoTestSummary`)
 
-| Key     | Action                                        |
-| ------- | --------------------------------------------- |
-| `<CR>`  | Show output of the test / package under cursor |
-| `r`     | Rerun                                         |
-| `f`     | Rerun only failed tests                       |
-| `o`     | Send failure locations to quickfix            |
-| `<C-c>` | Stop the running tests                        |
+These are neotest's defaults. Press `?` there for the full list.
 
-Failures are also written to the quickfix list (`:copen`) when a run fails.
+| Key       | Action                      |
+| --------- | --------------------------- |
+| `r`       | Run                         |
+| `d`       | Debug                       |
+| `u`       | Stop                        |
+| `o`       | Show output                 |
+| `i`       | Jump to the test            |
+| `J` / `K` | Next / previous failed test |
+| `m` / `R` | Mark / run marked           |
 
-### Test History (`:GoTestHistory`)
-
-| Key         | Action                                  |
-| ----------- | --------------------------------------- |
-| `<CR>`      | Show output of a run or test            |
-| `r`         | Rerun the run (or the test) under cursor |
-| `f`         | Rerun that run's failed tests           |
-| `]]` / `[[` | Next / previous run                     |
+Failures also show as diagnostics and in the quickfix list (`:copen`).
 
 ### Vulnerability Panel
 
@@ -213,6 +261,8 @@ lua/gotools/
 ├── state.lua             # Centralized state store
 ├── commands.lua          # User command registration
 ├── health.lua            # :checkhealth gotools
+├── tools.lua             # CLI checks, install prompts, installs
+├── testing.lua           # neotest setup and :GoTest* commands
 ├── async/
 │   └── job.lua           # vim.system wrapper (non-blocking)
 ├── utils/
@@ -220,7 +270,6 @@ lua/gotools/
 │   └── buf.lua           # offsets, overlays, minimal buffer updates
 ├── adapters/
 │   ├── gotests.lua       # gotests integration
-│   ├── gotestsum.lua     # streaming `go test -json` runner
 │   ├── gomodifytags.lua  # Interactive tag editor
 │   ├── iferr.lua         # Error handling insertion
 │   ├── fill.lua          # fillstruct/fillswitch (gopls, CLI fallback)
@@ -236,6 +285,15 @@ lua/gotools/
     ├── diff.lua          # Diff preview UI
     └── spinner.lua       # Async progress indicators
 ```
+
+## Development
+
+```sh
+nvim --headless -u NONE -l tests/run.lua
+```
+
+Set `GOTOOLS_TEST_PACK` to a directory with clones of neotest, nvim-nio,
+plenary.nvim, neotest-golang and a Go parser to include the neotest tests.
 
 ## License
 

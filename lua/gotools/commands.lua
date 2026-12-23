@@ -72,9 +72,9 @@ function M.setup()
 	end, "Show gotools tool status")
 
 	cmd("GotoolsInstall", function()
-		local cfg = require("gotools.state").get("config")
-		local missing = require("gotools.utils.detect").validate_all(cfg.tools, { quiet = true })
-		require("gotools.ui.notify").missing_tools(missing)
+		local names = vim.tbl_keys(require("gotools.state").get("config").tools)
+		table.sort(names)
+		require("gotools.ui.notify").missing_tools(require("gotools.tools").missing(names))
 	end, "Install missing Go tools")
 
 	-- ── gotests ──────────────────────────────────────────────────────────────────
@@ -90,32 +90,29 @@ function M.setup()
 		require("gotools.adapters.gotests").run(nil, { all = true, write = true })
 	end, "Generate and write tests immediately")
 
-	-- ── gotestsum ────────────────────────────────────────────────────────────────
-	cmd("GoTest", function(args)
-		local pkg = args.args ~= "" and args.args or nil
-		require("gotools.adapters.gotestsum").run({ pkg = pkg, verbose = true })
-	end, "Run tests with go test UI", { nargs = "?", complete = complete_pkg })
-
-	cmd("GoTestFunc", function()
-		local bufnr = vim.api.nvim_get_current_buf()
-		local row = vim.api.nvim_win_get_cursor(0)[1]
-		local detect = require("gotools.utils.detect")
-		local func_name = detect.detect_test_func(bufnr, row)
-		if func_name then
-			local pkg = detect.package_rel(bufnr)
-			require("gotools.adapters.gotestsum").run({ run = func_name, pkg = pkg, verbose = true })
-		else
-			require("gotools.ui.notify").warn("GoTestFunc: no Test function at cursor")
+	-- ── Testing (neotest) ────────────────────────────────────────────────────────
+	local function testing(fn)
+		return function()
+			require("gotools.testing")[fn]()
 		end
-	end, "Run test function under cursor")
+	end
 
-	cmd("GoTestAll", function()
-		require("gotools.adapters.gotestsum").run({ verbose = true })
-	end, "Run all tests")
-
-	cmd("GoTestHistory", function()
-		require("gotools.adapters.gotestsum").history()
-	end, "Show test run history")
+	cmd("GoTest", function(args)
+		require("gotools.testing").run_package(args.args ~= "" and args.args or nil)
+	end, "Run tests of a package and its subpackages", { nargs = "?", complete = complete_pkg })
+	cmd("GoTestAll", testing("run_package"), "Run all tests in the module")
+	cmd("GoTestFile", testing("run_file"), "Run tests in the current file")
+	cmd("GoTestFunc", testing("run_nearest"), "Run the test at the cursor")
+	cmd("GoTestLast", testing("run_last"), "Repeat the last test run")
+	cmd("GoTestFailed", testing("run_failed"), "Rerun failed tests")
+	cmd("GoTestDebug", testing("debug_nearest"), "Debug the test at the cursor")
+	cmd("GoTestWatch", testing("watch"), "Toggle rerunning this file's tests on save")
+	cmd("GoTestSummary", testing("summary"), "Toggle the test summary")
+	cmd("GoTestOutput", testing("output"), "Show output of the test at the cursor")
+	cmd("GoTestPanel", testing("output_panel"), "Toggle the test output panel")
+	cmd("GoTestStop", function(args)
+		require("gotools.testing").stop(args.bang)
+	end, "Stop the last test run (! to choose)", { bang = true })
 
 	-- ── gomodifytags ──────────────────────────────────────────────────────────────
 	cmd("GoModifyTags", function()

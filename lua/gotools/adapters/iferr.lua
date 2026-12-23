@@ -1,6 +1,6 @@
 -- lua/gotools/adapters/iferr.lua
 local job    = require("gotools.async.job")
-local detect = require("gotools.utils.detect")
+local tools  = require("gotools.tools")
 local notify = require("gotools.ui.notify")
 local M = {}
 
@@ -17,11 +17,7 @@ local function byte_offset(bufnr, row)
   return offset
 end
 
----Insert iferr snippet at cursor.
----`iferr` reads from stdin and outputs the snippet.
-function M.run()
-  if not detect.require_tool("iferr") then return end
-
+local function run()
   local bufnr  = vim.api.nvim_get_current_buf()
   local file   = vim.api.nvim_buf_get_name(bufnr)
   if not file:match("%.go$") then
@@ -71,6 +67,12 @@ function M.run()
       end
     end,
   })
+end
+
+---Insert iferr snippet at cursor.
+---`iferr` reads from stdin and outputs the snippet.
+function M.run()
+  tools.ensure("iferr", run, { at_cursor = true })
 end
 
 return M

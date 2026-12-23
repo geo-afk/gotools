@@ -1,6 +1,7 @@
 -- lua/gotools/adapters/gotests.lua
 local job     = require("gotools.async.job")
 local detect  = require("gotools.utils.detect")
+local tools   = require("gotools.tools")
 local diff_ui = require("gotools.ui.diff")
 local spinner = require("gotools.ui.spinner")
 local notify  = require("gotools.ui.notify")
@@ -84,15 +85,9 @@ local function open_test_file(path)
   vim.cmd("edit " .. vim.fn.fnameescape(path))
 end
 
----Generate test file and show diff preview.
----@param bufnr? integer
----@param opts? GotestsOpts
-function M.run(bufnr, opts)
-  if not detect.require_tool("gotests") then return end
-
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
-  opts  = opts or {}
-
+---@param bufnr integer
+---@param opts GotestsOpts
+local function generate(bufnr, opts)
   local file = vim.api.nvim_buf_get_name(bufnr)
   if file == "" or not file:match("%.go$") then
     notify.error("gotests: current buffer is not a Go file")
@@ -171,6 +166,14 @@ function M.run(bufnr, opts)
       )
     end,
   })
+end
+
+---Generate test file and show diff preview.
+---@param bufnr? integer
+---@param opts? GotestsOpts
+function M.run(bufnr, opts)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  tools.ensure("gotests", function() generate(bufnr, opts or {}) end)
 end
 
 ---Interactive: pick function under cursor.

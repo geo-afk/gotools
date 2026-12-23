@@ -33,17 +33,30 @@ function M.check()
   local cfg = require("gotools.state").get("config") or require("gotools").config
   local names = vim.tbl_keys(cfg.tools or {})
   table.sort(names)
-  local optional = { fillstruct = "gopls", fillswitch = "gopls" }
+  local tools = require("gotools.tools")
   for _, name in ipairs(names) do
     local t = cfg.tools[name]
-    local path = vim.fn.exepath(t.bin)
-    if path ~= "" then
-      h.ok(("%s: %s"):format(name, path))
-    elseif optional[name] then
-      h.info(("%s: not installed (optional — %s is used instead)"):format(name, optional[name]))
+    if tools.available(t.bin) then
+      h.ok(("%s: %s"):format(name, vim.fn.exepath(t.bin)))
+    elseif tools.on_demand[name] then
+      h.info(("%s: not installed (optional, offered when a command needs it)"):format(name))
     else
-      h.warn(("%s: `%s` not found in PATH"):format(name, t.bin), { t.install, "or run :GotoolsInstall" })
+      h.warn(("%s: `%s` not found in PATH"):format(name, t.bin), { tools.install_cmd(t), "or run :GotoolsInstall" })
     end
+  end
+
+  h.start("gotools: testing (neotest)")
+  local testing = require("gotools.testing")
+  local missing = testing.missing_plugins()
+  if #missing == 0 then
+    h.ok("neotest and neotest-golang are installed")
+  else
+    h.warn("missing plugins: " .. table.concat(missing, ", "), { "See the installation section of the gotools README" })
+  end
+  if testing.has_go_parser() then
+    h.ok("Go treesitter parser found")
+  else
+    h.warn("Go treesitter parser missing or too old for neotest-golang", { ":TSInstall! go (nvim-treesitter, `main` branch)" })
   end
 end
 

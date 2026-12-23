@@ -1,7 +1,6 @@
 -- lua/gotools/utils/detect.lua
 local job = require("gotools.async.job")
 local state = require("gotools.state")
-local notify = require("gotools.ui.notify")
 local M = {}
 
 local IS_WIN = vim.uv.os_uname().sysname:find("Windows") ~= nil
@@ -39,39 +38,6 @@ function M.get_version_async(bin, callback)
 	})
 end
 
----Validate all configured tools and update state. Cheap: only PATH lookups,
----no processes are spawned. Missing tools are reported with one notification
----(see `:GotoolsInstall`) instead of a focus-stealing popup.
----@param tools_cfg table
----@param opts? { quiet?: boolean }
----@return { name: string, cfg: table }[] missing
-function M.validate_all(tools_cfg, opts)
-	opts = opts or {}
-	local missing = {}
-	for name, cfg in pairs(tools_cfg) do
-		if M.has_bin(cfg.bin) then
-			if not state.tool_ok(name) then
-				state.set_tool_status(name, "ok")
-			end
-		else
-			state.set_tool_status(name, "missing")
-			table.insert(missing, { name = name, cfg = cfg })
-		end
-	end
-	table.sort(missing, function(a, b)
-		return a.name < b.name
-	end)
-
-	local config = state.get("config") or {}
-	if #missing > 0 and not opts.quiet and config.notify_missing ~= false then
-		local names = vim.tbl_map(function(m)
-			return m.name
-		end, missing)
-		notify.warn(("missing tools: %s — run :GotoolsInstall"):format(table.concat(names, ", ")))
-	end
-	return missing
-end
-
 ---Fetch versions for every available tool (used by the status dashboard).
 ---@param tools_cfg table
 ---@param on_done fun()
@@ -92,24 +58,6 @@ function M.fetch_versions(tools_cfg, on_done)
 	if pending == 0 then
 		on_done()
 	end
-end
-
----Validate single tool; return boolean
-function M.require_tool(name)
-	if state.tool_ok(name) then
-		return true
-	end
-	local cfg = require("gotools.state").get("config").tools[name]
-	if not cfg then
-		notify.error("Unknown tool: " .. name)
-		return false
-	end
-	if not M.has_bin(cfg.bin) then
-		notify.missing_tools({ { name = name, cfg = cfg } })
-		return false
-	end
-	state.set_tool_status(name, "ok")
-	return true
 end
 
 ---Detect Go module root from given path
@@ -233,13 +181,6 @@ function M.parse_loc(line, base)
 		path = vim.fs.joinpath(base, (path:gsub("^%.[\\/]", "")))
 	end
 	return { filename = vim.fs.normalize(path), lnum = tonumber(lnum), col = tonumber(col), text = msg }
-end
-
----Return OS-aware install command string
----@param cfg table  tool config entry
----@return string
-function M.install_cmd(cfg)
-	return cfg.install
 end
 
 function M.is_windows()
