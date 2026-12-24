@@ -21,6 +21,10 @@ local function line_reader(buf, cb)
 	local function feed(data)
 		local lines = vim.split(partial .. data, "\n", { plain = true })
 		partial = table.remove(lines)
+		for i, line in ipairs(lines) do
+			-- vim.system's `text` option doesn't apply to output callbacks.
+			lines[i] = line:gsub("\r+$", "")
+		end
 		if #lines == 0 then
 			return
 		end
@@ -35,7 +39,7 @@ local function line_reader(buf, cb)
 	end
 	local function flush()
 		if partial ~= "" then
-			local last = partial
+			local last = partial:gsub("\r+$", "")
 			partial = ""
 			table.insert(buf, last)
 			if cb then

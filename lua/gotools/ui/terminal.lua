@@ -1,7 +1,9 @@
 -- lua/gotools/ui/terminal.lua
 -- Dedicated terminal system. No external terminal plugin dependency.
-local state = require("gotools.state")
-local win   = require("gotools.ui.window")
+local chrome = require("gotools.ui.chrome")
+local glyphs = require("gotools.ui.glyphs")
+local state  = require("gotools.state")
+local win    = require("gotools.ui.window")
 local M = {}
 
 ---@class TermOpts
@@ -20,32 +22,61 @@ local function default_direction()
   return (cfg.terminal and cfg.terminal.direction) or "float"
 end
 
----Open (or re-open) a window showing `buf` in the configured direction.
----@return integer win
-local function open_term_win(buf, opts)
+---Title parts: name, then how the command is doing.
+local function status_title(term)
+  local name = term.opts.title or "terminal"
+  if term.opts.shell then return { name } end
+  if not term.exited then
+    return { name, { glyphs.get("running") .. " running", "GotoolsInfo" } }
+  end
+  local ok = term.code == 0
+  return {
+    name,
+    ok and { glyphs.get("ok") .. " done", "GotoolsOk" }
+      or { ("%s exit %s"):format(glyphs.get("error"), term.code or "?"), "GotoolsError" },
+    term.elapsed and ("%.1fs"):format(term.elapsed / 1000) or "",
+  }
+end
+
+---Show the status in the float's border, or in a split's window bar.
+local function refresh(term)
+  local w = term.win
+  if not (w and vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_buf(w) == term.buf) then return end
+  if vim.api.nvim_win_get_config(w).relative ~= "" then
+    win.update(w, { title = status_title(term), keys = term.keys() })
+    return
+  end
+  local bar = {}
+  for _, chunk in ipairs(chrome.title(status_title(term), vim.api.nvim_win_get_width(w))) do
+    bar[#bar + 1] = ("%%#%s#%s"):format(chunk[2] or "Normal", (chunk[1]:gsub("%%", "%%%%")))
+  end
+  vim.api.nvim_set_option_value("winbar", table.concat(bar), { win = w, scope = "local" })
+end
+
+---Open (or re-open) a window showing the terminal in the configured direction.
+local function open_term_win(term)
+  local opts = term.opts
   local dir = opts.direction or default_direction()
-  local w
   if dir == "split" or dir == "vsplit" then
     local size = dir == "split" and (opts.height or 15) or (opts.width or 80)
     vim.cmd(("botright %d%s"):format(size, dir == "split" and "split" or "vsplit"))
-    w = vim.api.nvim_get_current_win()
-    vim.api.nvim_win_set_buf(w, buf)
+    term.win = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(term.win, term.buf)
   else
-    w = win.open_float(buf, {
-      title   = " " .. (opts.title or "Terminal") .. " ",
-      footer  = " q close (after exit) · <C-\\><C-n> normal mode ",
+    term.win = win.open_float(term.buf, {
+      title   = status_title(term),
+      keys    = term.keys(),
+      close   = term.close,
       height  = opts.height,
       width   = opts.width,
       w_ratio = 0.85,
       h_ratio = 0.75,
-      enter   = true,
     })
   end
-  vim.wo[w].number     = false
-  vim.wo[w].relativenumber = false
-  vim.wo[w].signcolumn = "no"
-  vim.wo[w].wrap       = false
-  return w
+  for name, value in pairs({ number = false, relativenumber = false, signcolumn = "no", wrap = false }) do
+    vim.api.nvim_set_option_value(name, value, { win = term.win, scope = "local" })
+  end
+  refresh(term)
 end
 
 ---Internal: create a fresh terminal buffer running `cmd`
@@ -57,45 +88,77 @@ local function _make_term(cmd, opts)
   vim.bo[buf].bufhidden = opts.persist and "hide" or "wipe"
   vim.bo[buf].buflisted = false
 
-  local term = { buf = buf, opts = opts, exited = false }
-  term.win = open_term_win(buf, opts)
+  local term = { buf = buf, opts = opts, cmd = cmd, exited = false }
 
-  local function close_term()
+  function term.close()
     for _, w in ipairs(vim.fn.win_findbuf(buf)) do
       pcall(vim.api.nvim_win_close, w, true)
     end
   end
+  function term.rerun()
+    if not term.exited then return end
+    term.close()
+    M.run_in_term(cmd, opts.title, opts)
+  end
+  function term.keys()
+    if opts.shell or not term.exited then
+      return { { "<C-\\><C-n>", nil, "normal mode" } }
+    end
+    return { { "r", term.rerun, "run again" } }
+  end
+
+  open_term_win(term)
+
+  local function finished(code)
+    term.exited, term.code = true, code
+    term.elapsed = vim.uv.now() - term.started
+    if not vim.api.nvim_buf_is_valid(buf) then return end
+    if not opts.shell then
+      vim.keymap.set("n", "r", term.rerun, { buffer = buf, nowait = true, desc = "run again" })
+      if #vim.fn.win_findbuf(buf) == 0 then
+        -- The window was closed while the command kept running.
+        local notify = require("gotools.ui.notify")
+        if code == 0 then
+          notify.info(opts.title .. ": done")
+        else
+          notify.error(("%s: failed (exit %d)"):format(opts.title, code))
+        end
+      end
+    end
+    -- Leave terminal mode, so the output can be scrolled and q closes it.
+    if vim.api.nvim_get_current_buf() == buf and vim.api.nvim_get_mode().mode == "t" then
+      vim.cmd("stopinsert")
+    end
+    refresh(term)
+  end
 
   -- `jobstart(..., { term = true })` replaces the deprecated termopen().
-  local ok, chan = pcall(vim.fn.jobstart, cmd, {
-    term = true,
-    cwd  = opts.cwd or vim.uv.cwd(),
-    on_exit = function(_, code, _)
-      term.exited = true
-      if opts.on_exit then opts.on_exit(code) end
-      vim.schedule(function()
-        if vim.api.nvim_buf_is_valid(buf) then
-          -- Once the process is done, q / <Esc> close the window from terminal mode too.
-          vim.keymap.set("t", "q",     close_term, { buffer = buf, nowait = true })
-          vim.keymap.set("t", "<Esc>", close_term, { buffer = buf, nowait = true })
-        end
-      end)
-    end,
-  })
+  term.started = vim.uv.now()
+  local ok, chan = pcall(vim.api.nvim_buf_call, buf, function()
+    return vim.fn.jobstart(cmd, {
+      term = true,
+      cwd  = opts.cwd or vim.uv.cwd(),
+      on_exit = function(_, code, _)
+        if term.replaced then return end
+        vim.schedule(function() finished(code) end)
+        if opts.on_exit then opts.on_exit(code) end
+      end,
+    })
+  end)
   if not ok or chan <= 0 then
     require("gotools.ui.notify").error("failed to start terminal: " .. tostring(chan))
     term.exited = true
+    refresh(term)
     chan = nil
   end
   term.chan = chan
 
-  if vim.api.nvim_get_current_win() == term.win then
+  vim.keymap.set("n", "q",     term.close, { buffer = buf, nowait = true, desc = "close" })
+  vim.keymap.set("n", "<Esc>", term.close, { buffer = buf, nowait = true, desc = "close" })
+
+  if chan and vim.api.nvim_get_current_win() == term.win then
     vim.cmd("startinsert")
   end
-
-  vim.keymap.set("n", "q",     close_term, { buffer = buf, nowait = true })
-  vim.keymap.set("n", "<Esc>", close_term, { buffer = buf, nowait = true })
-
   return term
 end
 
@@ -119,7 +182,7 @@ function M.run_in_term(cmd, title, opts)
     if existing.opts.shell and not existing.exited then
       -- Long-lived shell: show it and type the command into it.
       if not (existing.win and vim.api.nvim_win_is_valid(existing.win)) then
-        existing.win = open_term_win(existing.buf, existing.opts)
+        open_term_win(existing)
       end
       vim.api.nvim_set_current_win(existing.win)
       if cmd ~= existing.cmd then
@@ -131,6 +194,7 @@ function M.run_in_term(cmd, title, opts)
     end
     -- One-shot terminal (e.g. `go build`): a finished job can't take input,
     -- so start a fresh one; a still-running one is stopped first.
+    existing.replaced = true
     if not existing.exited and existing.chan then
       pcall(vim.fn.jobstop, existing.chan)
     end
@@ -141,7 +205,6 @@ function M.run_in_term(cmd, title, opts)
   end
 
   local term = _make_term(cmd, opts)
-  term.cmd = cmd
   if key then
     state.set_terminal(key, term)
   end
@@ -150,7 +213,7 @@ end
 
 ---Open a persistent REPL-like terminal for Go commands.
 function M.open_go_repl()
-  return M.run_in_term(vim.o.shell, "Go Terminal", {
+  return M.run_in_term(vim.o.shell, "go terminal", {
     key     = "go_repl",
     persist = true,
     shell   = true,
@@ -159,22 +222,16 @@ end
 
 ---Show a read-only output window (not a real terminal, just buffer).
 ---@param lines string[]
----@param title? string
----@param hls?   table
+---@param title? string|(string|table)[]
 ---@param ft?    string
-function M.show_output(lines, title, hls, ft)
+function M.show_output(lines, title, ft)
   local buf  = win.scratch_buf(ft or "gotools_output", false)
-  win.set_lines(buf, #lines > 0 and lines or { "(no output)" }, hls)
+  win.set_lines(buf, #lines > 0 and lines or { "(no output)" })
   local w = win.open_float(buf, {
-    title   = title and (" " .. title .. " ") or " Output ",
-    footer  = " q close ",
+    title   = title or "output",
     w_ratio = 0.75,
     h_ratio = 0.7,
     zindex  = 60,
-  })
-  win.buf_map(buf, {
-    ["q"]     = function() win.close(w) end,
-    ["<Esc>"] = function() win.close(w) end,
   })
   return buf, w
 end

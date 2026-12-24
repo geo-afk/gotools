@@ -6,7 +6,7 @@ local detect = require("gotools.utils.detect")
 local tools  = require("gotools.tools")
 local notify = require("gotools.ui.notify")
 local spinner= require("gotools.ui.spinner")
-local win    = require("gotools.ui.window")
+local quickfix = require("gotools.ui.quickfix")
 local M = {}
 
 ---Resolve module root cwd
@@ -29,7 +29,6 @@ function M.run_in_term(args, title, bufnr)
   tools.ensure("go", function()
     term.run_in_term(cmd, t, {
       key     = key,
-      persist = true,
       cwd     = dir,
     })
   end)
@@ -76,7 +75,7 @@ function M.test_func()
   local row   = vim.api.nvim_win_get_cursor(0)[1]
   local func_name = detect.detect_test_func(bufnr, row)
   if not func_name then
-    notify.warn("toolchain: not inside a Test function")
+    notify.warn("not inside a test function")
     return
   end
   local pkg = detect.package_rel(bufnr)
@@ -177,68 +176,92 @@ end
 
 -- ─── Doc ─────────────────────────────────────────────────────────────────────
 
-local function show_doc(pkg)
-  if not pkg then
-    -- Use word under cursor
-    pkg = vim.fn.expand("<cword>")
+---List the locations in a failed command's output in the quickfix window.
+---@return boolean listed false if the output has none
+local function list_problems(title, output, base, severity)
+  local items = detect.parse_locs(output, base, severity)
+  if #items == 0 then return false end
+  quickfix.open(title, items)
+  notify.warn(("%s: %d problem%s"):format(title, #items, #items == 1 and "" or "s"))
+  return true
+end
+
+---What to look up for the cursor: `fmt.Println` on either half of it, then the
+---word alone (`x.Method` on a variable means nothing to `go doc`).
+local function doc_candidates()
+  local line = vim.api.nvim_get_current_line()
+  local col = vim.api.nvim_win_get_cursor(0)[2] + 1
+  local word = vim.fn.expand("<cword>")
+  local from = 1
+  while true do
+    local s, e = line:find("[%a_][%w_]*%.[%a_][%w_]*", from)
+    if not s then break end
+    if s <= col and col <= e then return { line:sub(s, e), word } end
+    from = e + 1
   end
-  if pkg == "" then
-    notify.warn("toolchain: provide a package name for go doc")
+  return word ~= "" and { word } or {}
+end
+
+local function show_doc(symbols)
+  if #symbols == 0 then
+    notify.warn("go doc: nothing to look up here, give it a package or symbol")
     return
   end
+  -- From the file's own package, so its symbols and imports resolve. Relative
+  -- paths come from command completion, which starts at the module root.
+  local dir = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":p:h")
+  if vim.bo.buftype ~= "" or vim.fn.isdirectory(dir) == 0 or vim.startswith(symbols[1], ".") then
+    dir = cwd(0)
+  end
 
-  local sid    = spinner.start("go doc: " .. pkg)
-  job.run({
-    cmd      = { "go", "doc", pkg },
-    cwd      = cwd(0),
-    on_exit  = function(code, stdout, stderr)
-      spinner.stop(sid)
-      if code ~= 0 then
-        notify.error("go doc: " .. vim.trim(stderr))
-        return
-      end
-      term.show_output(vim.split(stdout, "\n", { plain = true }), "go doc — " .. pkg, nil, "go")
-    end,
-  })
+  local first_error
+  local function try(i)
+    local symbol = symbols[i]
+    local sid = spinner.start("go doc " .. symbol)
+    job.run({
+      cmd     = { "go", "doc", symbol },
+      cwd     = dir,
+      on_exit = function(code, stdout, stderr)
+        spinner.stop(sid)
+        if code == 0 then
+          term.show_output(vim.split(vim.trim(stdout), "\n", { plain = true }), { "go doc", symbol }, "go")
+          return
+        end
+        first_error = first_error or stderr
+        if symbols[i + 1] then return try(i + 1) end
+        -- A file in this package that doesn't parse, e.g. an empty one.
+        if not list_problems("go doc " .. symbols[1], first_error, dir, "E") then
+          notify.error("go doc: " .. vim.trim(first_error):gsub("^doc: ", ""))
+        end
+      end,
+    })
+  end
+  try(1)
 end
 
 function M.doc(pkg)
-  tools.ensure("go", function() show_doc(pkg) end, { at_cursor = pkg == nil })
+  tools.ensure("go", function() show_doc(pkg and { pkg } or doc_candidates()) end, { at_cursor = pkg == nil })
 end
 
 -- ─── Vet ─────────────────────────────────────────────────────────────────────
 
 local function vet(bufnr, pkg)
-  local sid = spinner.start("go vet " .. pkg .. "…")
+  local title = "go vet " .. pkg
+  local sid = spinner.start(title)
   local root = cwd(bufnr)
   job.run({
     cmd     = { "go", "vet", pkg },
     cwd     = root,
     on_exit = function(code, stdout, stderr)
       spinner.stop(sid)
-      if code ~= 0 then
-        local combined = (stdout ~= "" and stdout or "") .. (stderr ~= "" and "\n" .. stderr or "")
-        local qf = {}
-        for _, line in ipairs(vim.split(combined, "\n")) do
-          local loc = detect.parse_loc(line, root)
-          if loc then
-            loc.type = "W"
-            table.insert(qf, loc)
-          end
-        end
-
-        if #qf > 0 then
-          vim.fn.setqflist({}, " ", { title = "go vet " .. pkg, items = qf })
-          notify.warn("go vet: issues found — :copen")
-          vim.cmd("copen")
-        else
-          -- If not parsable as qf, show raw output in floating window
-          local lines = vim.split(combined, "\n")
-          term.show_output(lines, "go vet output")
-        end
-      else
-        vim.fn.setqflist({}, " ", { title = "go vet " .. pkg, items = {} })
-        notify.info("go vet: clean ✓")
+      if code == 0 then
+        quickfix.clear(title)
+        notify.info(title .. ": no problems")
+        return
+      end
+      local output = vim.trim(stdout .. "\n" .. stderr)
+      if not list_problems(title, output, root, "W") then
+        term.show_output(vim.split(output, "\n"), { "go vet", pkg, { "failed", "GotoolsError" } })
       end
     end,
   })

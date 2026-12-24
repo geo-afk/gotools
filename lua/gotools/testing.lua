@@ -4,8 +4,12 @@
 -- neotest does discovery, execution, signs, diagnostics, summary and output.
 -- This module sets it up when the user hasn't, makes sure the CLIs exist, and
 -- maps the :GoTest* commands to neotest positions.
+local coverage = require("gotools.cover")
+local job = require("gotools.async.job")
 local detect = require("gotools.utils.detect")
 local notify = require("gotools.ui.notify")
+local glyphs = require("gotools.ui.glyphs")
+local quickfix = require("gotools.ui.quickfix")
 local state = require("gotools.state")
 local tools = require("gotools.tools")
 local M = {}
@@ -19,9 +23,28 @@ M.plugins = {
 	{ module = ADAPTER, repo = "fredrikaverpil/neotest-golang" },
 }
 
+local function config()
+	return (state.get("config") or {}).testing or require("gotools").config.testing
+end
+
+local hooked = {}
+---Let the user's plugin manager load a plugin that is about to be needed.
+---@param name "neotest"|"dap"
+local function before_load(name)
+	local hook = config().on_load
+	if hook and not hooked[name] then
+		hooked[name] = true
+		local ok, err = pcall(hook, name)
+		if not ok then
+			notify.error(("testing.on_load(%q) failed: %s"):format(name, err))
+		end
+	end
+end
+
 ---Repos of required plugins that can't be loaded.
 ---@return string[]
 function M.missing_plugins()
+	before_load("neotest")
 	local out = {}
 	for _, p in ipairs(M.plugins) do
 		if not pcall(require, p.module) then
@@ -96,6 +119,7 @@ local function track_failures(adapter)
 				failed[pos.id] = bad or nil
 			end
 		end
+		vim.schedule(coverage.finish)
 		return results
 	end
 end
@@ -106,6 +130,96 @@ local function adapter_opts(cfg)
 		go_test_args = cfg.go_test_args,
 		filter_dir_patterns = { "**/vendor", "**/testdata" },
 	}, cfg.adapter or {})
+end
+
+local flags -- { race: boolean, tags: string[] }, changed by :GoTestRace and :GoTestTags
+local base -- the adapter's options before our flags
+
+local function resolve(value)
+	if type(value) == "function" then
+		value = value()
+	end
+	return vim.deepcopy(value or {})
+end
+
+local function tag_args()
+	return #flags.tags > 0 and { "-tags=" .. table.concat(flags.tags, ",") } or {}
+end
+
+---Arguments for `go test`, with the current flags.
+local function go_test_args()
+	local args = resolve(base.go_test_args)
+	if flags.race and not vim.list_contains(args, "-race") then
+		table.insert(args, "-race")
+	end
+	return vim.list_extend(args, tag_args())
+end
+
+---Hand the flags to the adapter. Tags matter to `go list` and the debugger too,
+---or files behind them don't exist for those.
+local function apply_flags()
+	local options = require("neotest-golang.options")
+	if not base then
+		local now = options.get()
+		base = { go_test_args = now.go_test_args, go_list_args = now.go_list_args, dap_go_opts = now.dap_go_opts }
+	end
+	local set = {
+		go_test_args = go_test_args,
+		go_list_args = function()
+			return vim.list_extend(resolve(base.go_list_args), tag_args())
+		end,
+	}
+	if #flags.tags > 0 then
+		local dap = resolve(base.dap_go_opts)
+		dap.delve = dap.delve or {}
+		local build = dap.delve.build_flags or {}
+		build = type(build) == "table" and build or (build ~= "" and { build } or {})
+		dap.delve.build_flags = vim.list_extend(build, tag_args())
+		set.dap_go_opts = dap
+	else
+		set.dap_go_opts = base.dap_go_opts
+	end
+	options.set(set)
+end
+
+local prepared = false
+---Everything the adapter needs once, whoever calls neotest.setup().
+local function prepare()
+	if prepared then
+		return
+	end
+	prepared = true
+	fix_windows_paths()
+	track_failures(require(ADAPTER))
+	flags = { race = config().race == true, tags = resolve(config().tags) }
+	apply_flags()
+end
+
+---The Go adapter with the options from gotools' setup(), for people who call
+---neotest.setup() themselves:
+---  adapters = { require("gotools.testing").adapter() }
+---@return table
+function M.adapter()
+	local adapter = require(ADAPTER)(adapter_opts(config()))
+	prepare()
+	return adapter
+end
+
+---neotest.setup() options that go with the rest of gotools' UI.
+local function neotest_defaults()
+	local border = ((state.get("config") or {}).ui or {}).border
+	return {
+		icons = {
+			passed = glyphs.get("ok"),
+			failed = glyphs.get("error"),
+			running = glyphs.get("running"),
+			skipped = glyphs.get("half"),
+			unknown = glyphs.get("pending"),
+			running_animated = glyphs.frames(),
+		},
+		floating = { border = border },
+		output = { open_on_run = false },
+	}
 end
 
 local neotest
@@ -126,14 +240,12 @@ local function load()
 		return nil
 	end
 
-	local cfg = state.get("config").testing
+	local cfg = config()
 	local nt = require("neotest")
-	local adapter = require(ADAPTER)
-	fix_windows_paths()
 	if nt.run == nil then
 		-- neotest's consumers only exist after its setup().
-		nt.setup(vim.tbl_deep_extend("force", {
-			adapters = { adapter(adapter_opts(cfg)) },
+		nt.setup(vim.tbl_deep_extend("force", neotest_defaults(), {
+			adapters = { M.adapter() },
 		}, cfg.neotest or {}))
 	else
 		local adapters = require("neotest.config").adapters
@@ -141,22 +253,64 @@ local function load()
 			return a.name == ADAPTER
 		end)
 		if not present then
-			table.insert(adapters, adapter(adapter_opts(cfg)))
+			table.insert(adapters, M.adapter())
 		end
 	end
-	track_failures(adapter)
+	prepare()
 	neotest = nt
 	return neotest
 end
 
+---Call `fn` if Go can load packages in and below `dir`. neotest-golang builds
+---its command from `go list`, and crashes when that prints nothing: one file
+---without a package clause is enough. Say what is wrong instead.
+---@param dir string
+---@param fn fun()
+local function check_packages(dir, fn)
+	job.run({
+		cmd = vim.list_extend({ "go", "list" }, vim.list_extend(tag_args(), { "./..." })),
+		cwd = dir,
+		on_exit = function(code, stdout, stderr)
+			if vim.trim(stdout) ~= "" then
+				quickfix.clear("go list")
+				return fn()
+			end
+			local items = code ~= 0 and detect.parse_locs(stderr, dir, "E") or {}
+			if #items > 0 then
+				quickfix.open("go list", items)
+				local first = items[1]
+				notify.error(("tests not run: %s:%d: %s"):format(vim.fs.basename(first.filename), first.lnum, first.text))
+			elseif code ~= 0 then
+				notify.error("tests not run: " .. vim.trim(stderr))
+			else
+				notify.warn("no Go packages in " .. vim.fn.fnamemodify(dir, ":~:."))
+			end
+		end,
+	})
+end
+
 ---Load neotest and check the CLIs, then call `fn(neotest)`.
 ---@param fn fun(nt: table)
----@param opts? { tools?: string[], at_cursor?: boolean }
+---@param opts? { tools?: string[], at_cursor?: boolean, dir?: string }
+---  dir: also check that Go can load the packages there
 local function with_neotest(fn, opts)
 	opts = opts or {}
 	local nt = load()
 	if not nt then
 		return
+	end
+	if opts.dir then
+		local run = fn
+		fn = function()
+			local buf = vim.api.nvim_get_current_buf()
+			check_packages(opts.dir, function()
+				if opts.at_cursor and vim.api.nvim_get_current_buf() ~= buf then
+					notify.info("you switched buffers: run the command again")
+					return
+				end
+				run(nt)
+			end)
+		end
 	end
 	local required = vim.list_extend({ "go" }, opts.tools or {})
 	tools.ensure(required, function()
@@ -212,7 +366,7 @@ function M.run_package(pkg)
 	end
 	local dir = resolve_dir(root, pkg or "./...")
 	if vim.fn.isdirectory(dir) == 0 then
-		notify.error("no such package: " .. pkg)
+		notify.error("no such package: " .. (pkg or dir))
 		return
 	end
 	with_neotest(function(nt)
@@ -220,7 +374,11 @@ function M.run_package(pkg)
 		if state.get("config").testing.summary then
 			nt.summary.open()
 		end
-	end)
+	end, { dir = dir })
+end
+
+local function file_dir()
+	return vim.fs.dirname(vim.api.nvim_buf_get_name(0))
 end
 
 local function in_test_file()
@@ -238,7 +396,7 @@ function M.run_file()
 	local file = vim.api.nvim_buf_get_name(0)
 	with_neotest(function(nt)
 		nt.run.run({ file })
-	end)
+	end, { dir = file_dir() })
 end
 
 ---Run the test (or subtest) at the cursor. Benchmarks and fuzz tests are not
@@ -254,20 +412,21 @@ function M.run_nearest()
 	end
 	with_neotest(function(nt)
 		nt.run.run()
-	end, { at_cursor = true })
+	end, { at_cursor = true, dir = file_dir() })
 end
 
 function M.debug_nearest()
 	if not in_test_file() then
 		return
 	end
+	before_load("dap")
 	if not (pcall(require, "dap") and pcall(require, "dap-go")) then
 		notify.error("debugging needs these plugins: mfussenegger/nvim-dap, leoluz/nvim-dap-go")
 		return
 	end
 	with_neotest(function(nt)
 		nt.run.run({ strategy = "dap" })
-	end, { at_cursor = true, tools = { "dlv" } })
+	end, { at_cursor = true, tools = { "dlv" }, dir = file_dir() })
 end
 
 function M.run_last()
@@ -346,15 +505,141 @@ function M.output_panel()
 	end
 end
 
----Rerun the current file's tests when it or code it uses is saved (needs gopls).
+---Show the output of a running test as it is written.
+function M.attach()
+	local nt = load()
+	if nt then
+		nt.run.attach({ interactive = true })
+	end
+end
+
+---Go to the next (1) or previous (-1) failed test in this file.
+---@param direction 1|-1
+function M.jump_failed(direction)
+	if not in_test_file() then
+		return
+	end
+	local nt = load()
+	if nt then
+		nt.jump[direction == 1 and "next" or "prev"]({ status = "failed" })
+	end
+end
+
+-- ─── Coverage ────────────────────────────────────────────────────────────────
+
+---Run a package and everything below it (default: the current file's package)
+---and show which lines the tests reach.
+---@param pkg? string
+function M.cover(pkg)
+	local root = module_root()
+	if not root then
+		return
+	end
+	local dir = pkg and resolve_dir(root, pkg) or (vim.bo.buftype == "" and file_dir() or root)
+	if vim.fn.isdirectory(dir) == 0 then
+		notify.error("no such package: " .. (pkg or dir))
+		return
+	end
+	with_neotest(function(nt)
+		local args = go_test_args()
+		table.insert(args, "-coverprofile=" .. coverage.start(root))
+		nt.run.run({ dir, extra_args = { go_test_args = args } })
+	end, { dir = dir })
+end
+
+-- ─── Flags ───────────────────────────────────────────────────────────────────
+
+---Toggle the race detector for the following runs.
+function M.toggle_race()
+	if not load() then
+		return
+	end
+	if flags.race then
+		flags.race = false
+		notify.info("race detector off")
+		return
+	end
+	-- Without cgo every run would fail.
+	job.run({
+		cmd = { "go", "env", "CGO_ENABLED", "CC" },
+		on_exit = function(_, stdout)
+			local cgo, cc = unpack(vim.split(stdout, "\n"))
+			cc = vim.split(cc or "", " ")[1]
+			if cgo ~= "1" or vim.fn.executable(cc) ~= 1 then
+				notify.error("the race detector needs cgo and a C compiler (gcc or clang)")
+				return
+			end
+			flags.race = true
+			notify.info("race detector on (the first run is slow)")
+		end,
+	})
+end
+
+---Set the build tags for the following runs. No tags clears them.
+---@param tags string[]
+function M.set_tags(tags)
+	if not load() then
+		return
+	end
+	flags.tags = tags
+	apply_flags()
+	notify.info(#tags > 0 and "test build tags: " .. table.concat(tags, ", ") or "test build tags cleared")
+end
+
+-- ─── Watch ───────────────────────────────────────────────────────────────────
+
+local watched = {} -- { [file] = autocmd id }
+
+---Rerun the current file's tests when a file of a package they depend on is
+---saved. neotest's own watcher needs an LSP client, and compares paths in a way
+---that doesn't work on Windows; `go list` knows the dependencies exactly.
 function M.watch()
 	if not in_test_file() then
 		return
 	end
 	local file = vim.api.nvim_buf_get_name(0)
+	local name = vim.fs.basename(file)
+	if watched[file] then
+		vim.api.nvim_del_autocmd(watched[file])
+		watched[file] = nil
+		notify.info("stopped watching " .. name)
+		return
+	end
+
+	local dir = file_dir()
 	with_neotest(function(nt)
-		nt.watch.toggle({ file })
-	end)
+		local function run()
+			nt.run.run({ file })
+		end
+		watched[file] = vim.api.nvim_create_autocmd("BufWritePost", {
+			group = vim.api.nvim_create_augroup("GotoolsWatch", { clear = false }),
+			pattern = "*.go",
+			callback = function(args)
+				local saved = vim.fs.dirname(vim.fs.normalize(vim.api.nvim_buf_get_name(args.buf)))
+				local cmd = vim.list_extend({ "go", "list", "-deps", "-test", "-f", "{{if not .Standard}}{{.Dir}}{{end}}" }, tag_args())
+				job.run({
+					cmd = cmd,
+					cwd = dir,
+					on_exit = function(code, stdout, stderr)
+						if not watched[file] then
+							return
+						end
+						if code ~= 0 then
+							notify.warn(("%s not run: %s"):format(name, vim.split(vim.trim(stderr), "\n")[1]))
+							return
+						end
+						for _, dep in ipairs(vim.split(stdout, "\n", { trimempty = true })) do
+							if vim.fs.normalize(dep):lower() == saved:lower() then
+								return run()
+							end
+						end
+					end,
+				})
+			end,
+		})
+		notify.info("watching " .. name)
+		run()
+	end, { dir = dir })
 end
 
 return M

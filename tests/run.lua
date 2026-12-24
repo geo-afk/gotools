@@ -125,12 +125,244 @@ test("commands: every command is registered", function()
 	for _, name in ipairs({
 		"GoTest", "GoTestAll", "GoTestFile", "GoTestFunc", "GoTestLast", "GoTestFailed", "GoTestDebug",
 		"GoTestWatch", "GoTestSummary", "GoTestOutput", "GoTestPanel", "GoTestStop", "GotoolsInstall",
+		"GoTestAttach", "GoTestNextFailed", "GoTestPrevFailed", "GoTestCover", "GoTestCoverSummary", "GoTestRace",
+		"GoTestTags",
 	}) do
 		eq(2, vim.fn.exists(":" .. name))
 	end
 end)
 
 job.run = real_run
+
+-- ─── UI ──────────────────────────────────────────────────────────────────────
+
+local detect = require("gotools.utils.detect")
+local quickfix = require("gotools.ui.quickfix")
+local window = require("gotools.ui.window")
+
+local function text_of(chunks)
+	return table.concat(vim.tbl_map(function(c) return c[1] end, chunks))
+end
+local function buf_text(buf)
+	return table.concat(vim.api.nvim_buf_get_lines(buf or 0, 0, -1, false), "\n")
+end
+local function press(keys)
+	vim.api.nvim_feedkeys(vim.keycode(keys), "xt", false)
+end
+local function close_floats()
+	vim.cmd("silent! fclose!")
+	vim.cmd("silent! only!")
+end
+
+local go_mod = vim.fs.joinpath(tmp, "ui")
+vim.fn.mkdir(go_mod .. "/empty", "p")
+vim.fn.writefile({ "module example.com/ui", "", "go 1.21" }, go_mod .. "/go.mod")
+vim.fn.writefile({ "package ui", "", "func f() {}" }, go_mod .. "/a.go")
+local a_go = vim.fs.normalize(go_mod .. "/a.go")
+
+test("parse_loc: tool name prefixes", function()
+	for _, line in ipairs({ "vet: ./a.go:3:5: boom", "vet.exe: .\\a.go:3:5: boom", "doc: a.go:3:5: boom", "a.go:3:5: boom" }) do
+		local loc = assert(detect.parse_loc(line, go_mod), line)
+		eq({ a_go, 3, 5, "boom" }, { loc.filename, loc.lnum, loc.col, loc.text })
+	end
+	eq(nil, detect.parse_loc("# example.com/ui", go_mod))
+end)
+
+for _, case in ipairs({ { "", "unset" }, { "v:lua.require'no_such_module'.text", "broken" } }) do
+	test("quickfix: opens with 'quickfixtextfunc' " .. case[2], function()
+		reset(nil)
+		vim.o.quickfixtextfunc = case[1]
+		local items = detect.parse_locs("a.go:3:5: one\na.go:10: two\na.go:3:5: one", go_mod, "W")
+		eq(2, #items)
+		for _ = 1, 2 do -- the second time the window is already open
+			quickfix.open("demo", items)
+			eq("quickfix", vim.bo.buftype)
+			local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+			eq(2, #lines)
+			assert(lines[1]:find("a.go  3:5  ", 1, true), lines[1])
+			assert(not lines[2]:find("a.go", 1, true), lines[2])
+		end
+		vim.wait(20)
+		quickfix.clear("something else")
+		assert(vim.fn.getqflist({ winid = 1 }).winid ~= 0)
+		quickfix.clear("demo")
+		eq(0, vim.fn.getqflist({ winid = 1 }).winid)
+		vim.o.quickfixtextfunc = ""
+	end)
+end
+
+test("quickfix: a working 'quickfixtextfunc' of the user's is kept", function()
+	_G.user_textfunc = function(info)
+		return vim.tbl_map(function() return "mine" end, vim.fn.range(info.start_idx, info.end_idx))
+	end
+	vim.o.quickfixtextfunc = "v:lua.user_textfunc"
+	quickfix.open("demo", { { filename = a_go, lnum = 1, text = "x" } })
+	eq("mine", buf_text())
+	vim.o.quickfixtextfunc = ""
+	close_floats()
+end)
+
+test("coverage: parses a profile", function()
+	local got = require("gotools.cover").parse({
+		"mode: set",
+		"example.com/ui/a.go:3.10,5.2 2 1",
+		"example.com/ui/a.go:5.2,6.10 1 0",
+		"example.com/ui/b.go:1.1,2.5 1 0",
+		"example.com/ui/b.go:1.1,2.5 1 3", -- the same block, run by another package's tests
+		"other.org/x/c.go:1.1,2.5 1 1",
+	}, go_mod)
+	eq(2, vim.tbl_count(got))
+	eq({ covered = 2, total = 3, lines = { [3] = "covered", [4] = "covered", [5] = "partial", [6] = "uncovered" } }, got[a_go])
+	eq(1, got[vim.fs.normalize(go_mod .. "/b.go")].covered)
+end)
+
+test("chrome: titles and hints fit their width", function()
+	local chrome = require("gotools.ui.chrome")
+	eq(" a · b ", text_of(chrome.title({ "a", "", "b" }, 40)))
+	for max = 4, 60 do
+		assert(chrome.width(chrome.title({ "a long name", "détail", "more" }, max)) <= max)
+		local hints = text_of(chrome.hints({ { "<CR>", "install" }, { "I", "install all" }, { "q", "close" } }, max))
+		assert(vim.api.nvim_strwidth(hints) <= max, hints)
+		if max > 12 then
+			assert(hints:find("q close", 1, true), hints)
+		end
+	end
+end)
+
+test("glyphs: the ascii tier is ascii", function()
+	local config = require("gotools.state").get("config")
+	config.ui.icons = "ascii"
+	local glyphs = require("gotools.ui.glyphs")
+	for _, name in ipairs({ "ok", "error", "add", "remove", "arrow", "dot", "ellipsis", "corner", "gauge_done" }) do
+		assert(not glyphs.get(name):find("[\128-\255]"), name)
+	end
+	config.ui.icons = "auto"
+end)
+
+test("dashboard and install panel: open, move, close", function()
+	reset(nil)
+	job.run = real_run
+	vim.cmd("GotoolsStatus")
+	assert(buf_text():find("govulncheck", 1, true))
+	local row = vim.api.nvim_win_get_cursor(0)[1]
+	press("j")
+	eq(row + 1, vim.api.nvim_win_get_cursor(0)[1])
+	press("q")
+	eq("", vim.api.nvim_win_get_config(0).relative)
+	reset(nil)
+	require("gotools.ui.notify").missing_tools({ "gt_no", "gt_opt" })
+	press("G")
+	press("<CR>")
+	eq({ "go install example.com/gt_opt@latest" }, installs)
+	close_floats()
+end)
+
+test("diff: accept, reject, and nothing to show", function()
+	local diff = require("gotools.ui.diff")
+	local got
+	local function accept(lines) got = lines end
+	eq(false, diff.show({ "a" }, { "a" }, "t", accept))
+	eq(true, diff.show({ "a", "b" }, { "x", "b" }, "t", accept))
+	eq(1, vim.api.nvim_win_get_cursor(0)[1])
+	press("r")
+	eq(nil, got)
+	eq(1, #vim.api.nvim_list_wins())
+	diff.show({}, { "x", "b" }, "t", accept)
+	press("a")
+	eq({ "x", "b" }, got)
+	eq(1, #vim.api.nvim_list_wins())
+end)
+
+test("govulncheck: a call path opens the file in a normal window", function()
+	local vulncheck = require("gotools.adapters.govulncheck")
+	local function vulns(name)
+		return vulncheck.build_report({
+			{ osv = { id = "GO-1", summary = "Two\nlines", details = "More" } },
+			{ finding = { osv = "GO-1", fixed_version = "v1.2.3", trace = {
+				{ module = "m", version = "v1", package = "m/p", ["function"] = "Bad", position = { filename = "p/gone.go", line = 1 } },
+				{ module = "example.com/ui", package = "example.com/ui", ["function"] = "f", position = { filename = name, line = 3, column = 1 } },
+			} } },
+		})
+	end
+	vulncheck._show_panel(vulns("a.go"), "./...", go_mod)
+	press("<CR>")
+	eq(3, #vim.api.nvim_list_wins())
+	vim.fn.search("a.go:3")
+	press("<CR>")
+	eq(1, #vim.api.nvim_list_wins())
+	eq(a_go, vim.fs.normalize(vim.api.nvim_buf_get_name(0)))
+	eq(3, vim.api.nvim_win_get_cursor(0)[1])
+	vulncheck._show_panel({}, "./...", go_mod)
+	assert(buf_text():find("No known vulnerabilities", 1, true))
+	press("q")
+end)
+
+test("terminal: status, rerun and persist = false", function()
+	local terminal = require("gotools.ui.terminal")
+	local cmd = { vim.v.progpath, "--version" }
+	local function title()
+		return text_of(vim.api.nvim_win_get_config(0).title)
+	end
+	local term = terminal.run_in_term(cmd, "demo")
+	assert(title():find("running", 1, true), title())
+	assert(vim.wait(5000, function() return term.elapsed ~= nil end))
+	assert(title():find("done", 1, true), title())
+	press("r")
+	assert(not vim.api.nvim_buf_is_valid(term.buf))
+	local config = require("gotools.state").get("config").terminal
+	config.persist = false
+	local second = terminal.run_in_term(cmd, "demo")
+	eq("wipe", vim.bo[second.buf].bufhidden)
+	config.persist = true
+	assert(vim.wait(5000, function() return second.elapsed ~= nil end))
+	close_floats()
+end)
+
+test("spinner: shows a float without taking focus", function()
+	local spinner = require("gotools.ui.spinner")
+	local before, win = #vim.api.nvim_list_wins(), vim.api.nvim_get_current_win()
+	local one, two = spinner.start("one"), spinner.start("two")
+	vim.wait(300)
+	eq({ before + 1, win }, { #vim.api.nvim_list_wins(), vim.api.nvim_get_current_win() })
+	spinner.stop(one)
+	spinner.stop(two)
+	eq(before, #vim.api.nvim_list_wins())
+end)
+
+test("output lines have no carriage returns", function()
+	local out
+	job.run = real_run
+	job.run({ cmd = { vim.v.progpath, "--headless", "-u", "NONE", "--cmd", [[lua io.stdout:write("a\r\nb\r\n")]], "+q" },
+		on_exit = function(_, stdout, stderr) out = stdout .. stderr end })
+	assert(vim.wait(5000, function() return out ~= nil end))
+	assert(not out:find("\r"), vim.inspect(out))
+end)
+
+if vim.fn.executable("go") == 1 then
+	test("GoVet: lists type errors", function()
+		reset(nil)
+		job.run = real_run
+		vim.fn.writefile({ "package ui", "", "func f() { undefined_name() }" }, a_go)
+		vim.cmd.edit(a_go)
+		vim.cmd("edit!")
+		vim.cmd("GoVet")
+		assert(vim.wait(60000, function() return vim.bo.buftype == "quickfix" end, 50), vim.inspect(messages))
+		local list = vim.fn.getqflist()
+		eq({ 1, 3 }, { #list, list[1].lnum })
+		close_floats()
+	end)
+
+	test("GoDoc: a file that doesn't parse is listed", function()
+		reset(nil)
+		job.run = real_run
+		vim.fn.writefile({}, a_go)
+		vim.cmd.edit(a_go)
+		vim.cmd("GoDoc f")
+		assert(vim.wait(20000, function() return vim.bo.buftype == "quickfix" end, 50), vim.inspect(messages))
+		eq(a_go, vim.fs.normalize(vim.api.nvim_buf_get_name(vim.fn.getqflist()[1].bufnr)))
+		close_floats()
+	end)
+end
 
 -- ─── neotest ─────────────────────────────────────────────────────────────────
 
@@ -196,7 +428,7 @@ func BenchmarkX(b *testing.B) {}]])
 
 	-- GOTOOLS_TEST_OWN=1: neotest was already set up, without the Go adapter.
 	if vim.env.GOTOOLS_TEST_OWN then
-		require("neotest").setup({ adapters = {} })
+		require("neotest").setup({ adapters = vim.env.GOTOOLS_TEST_OWN == "2" and { testing.adapter() } or {} })
 	end
 	reset("Not now")
 	job.run = real_run
@@ -230,6 +462,68 @@ func BenchmarkX(b *testing.B) {}]])
 		vim.fn.win_gotoid(vim.fn.bufwinid("a_test.go"))
 		eq("failed", run(function() vim.cmd("GoTestFile") end).TestTable)
 		eq("failed", run(function() vim.cmd("GoTestLast") end).TestTable)
+	end)
+
+	test("GoTestCover: runs with a profile and marks lines", function()
+		write("a.go", "package demo\n\nfunc Used() int {\n\treturn 1\n}\n\nfunc Unused() int {\n\treturn 2\n}")
+		write("a_test.go", 'package demo\n\nimport "testing"\n\nfunc TestPass(t *testing.T) { Used() }')
+		vim.cmd("edit!")
+		run(function() vim.cmd("GoTestCover .") end)
+		assert(vim.wait(5000, function()
+			return messages[#messages] and messages[#messages]:find("coverage: 50.0%", 1, true)
+		end), vim.inspect(messages))
+		vim.cmd.edit(vim.fs.joinpath(mod, "a.go"))
+		local ns = vim.api.nvim_get_namespaces().gotools_coverage
+		local marks = vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, { details = true })
+		eq({ "GotoolsCovered", "GotoolsUncovered" }, { marks[1][4].sign_hl_group, marks[#marks][4].sign_hl_group })
+		vim.cmd("GoTestCoverSummary")
+		assert(buf_text():find("a.go   50.0%", 1, true), buf_text())
+		press("c")
+		eq(0, #vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, {}))
+	end)
+
+	test("GoTestWatch: reruns when a dependency is saved, until toggled off", function()
+		vim.cmd.edit(vim.fs.joinpath(mod, "a_test.go"))
+		eq({ TestPass = "passed" }, run(function() vim.cmd("GoTestWatch") end))
+		vim.cmd.edit(vim.fs.joinpath(mod, "a.go"))
+		eq({ TestPass = "passed" }, run(function() vim.cmd("silent write") end))
+		runs = 0
+		vim.cmd.edit(vim.fs.joinpath(mod, "sub/b_test.go")) -- not a dependency
+		vim.cmd("silent write")
+		vim.wait(2500)
+		eq(0, runs)
+		vim.cmd.edit(vim.fs.joinpath(mod, "a_test.go"))
+		vim.cmd("GoTestWatch")
+		vim.cmd("silent write")
+		vim.wait(1500)
+		eq(0, runs)
+	end)
+
+	test("GoTestTags: files behind a build tag are tested", function()
+		write("tag_test.go", '//go:build special\n\npackage demo\n\nimport "testing"\n\nfunc TestTagged(t *testing.T) {}')
+		vim.cmd("GoTestTags special")
+		eq({ "-tags=special" }, require("neotest-golang.options").get().dap_go_opts.delve.build_flags)
+		vim.cmd.edit(vim.fs.joinpath(mod, "tag_test.go"))
+		eq({ TestTagged = "passed" }, run(function() vim.cmd("GoTestFile") end))
+		vim.cmd("GoTestTags")
+		assert(not vim.list_contains(require("neotest-golang.options").get().go_test_args(), "-tags=special"))
+		vim.cmd.edit(vim.fs.joinpath(mod, "a_test.go"))
+	end)
+
+	test("packages Go can't load are reported, not run", function()
+		write("a_test.go", "")
+		vim.cmd("edit!")
+		reset(nil)
+		job.run = real_run
+		runs = 0
+		vim.cmd("GoTestAll")
+		assert(vim.wait(20000, function() return vim.bo.buftype == "quickfix" end, 50), vim.inspect(messages))
+		eq(1, #messages)
+		assert(messages[1]:find("tests not run", 1, true), messages[1])
+		vim.wait(500)
+		eq(0, runs)
+		vim.cmd("cclose")
+		vim.fn.win_gotoid(vim.fn.bufwinid("a_test.go"))
 	end)
 
 	test("compile errors count as failures; fixing clears them", function()

@@ -110,7 +110,7 @@ local function generate(bufnr, opts)
   end
 
   local cmd = build_cmd(file, opts)
-  local sid = spinner.start("gotests: generating…")
+  local sid = spinner.start("gotests: generating")
 
   job.run({
     cmd     = cmd,
@@ -124,7 +124,7 @@ local function generate(bufnr, opts)
 
       if opts.write then
         if stdout:match("Generated %S+") then
-          notify.info("gotests: " .. stdout:gsub("\n", ", "))
+          notify.info("gotests: " .. vim.trim(stdout):gsub("\n", ", "))
           open_test_file(test_file)
         else
           notify.warn("gotests: nothing generated (functions may already have tests)")
@@ -143,16 +143,16 @@ local function generate(bufnr, opts)
         -- compiled your dependencies: reinstall it with your current Go.
         local msg = vim.trim(stdout ~= "" and stdout or stderr)
         notify.warn("gotests: " .. (msg ~= "" and msg or "nothing generated")
-          .. " (if the functions have no tests yet, reinstall gotests with your current Go: :GotoolsInstall)")
+          .. " (if the functions have no tests yet, update gotests: `u` in :GotoolsStatus)")
         return
       end
 
       local existing = vim.fn.filereadable(test_file) == 1 and vim.fn.readfile(test_file) or {}
 
-      diff_ui.show(
+      local shown = diff_ui.show(
         existing,
         generated,
-        "gotests — " .. vim.fn.fnamemodify(test_file, ":t"),
+        "gotests",
         function(lines)
           -- gotests already merged the existing file, so write it whole.
           if vim.fn.writefile(lines, test_file) ~= 0 then
@@ -162,8 +162,11 @@ local function generate(bufnr, opts)
           notify.info("gotests: written to " .. vim.fn.fnamemodify(test_file, ":t"))
           open_test_file(test_file)
         end,
-        { left_label = #existing > 0 and "Current test file" or "(new file)", right_label = "With generated tests" }
+        { left_label = vim.fn.fnamemodify(test_file, ":t") .. (#existing > 0 and "" or " (new file)") }
       )
+      if not shown then
+        notify.info("gotests: nothing to add, the functions already have tests")
+      end
     end,
   })
 end

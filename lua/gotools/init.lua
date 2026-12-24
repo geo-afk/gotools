@@ -22,10 +22,10 @@ M.config = {
 	},
 	ui = {
 		border = "rounded",
-		blend = 10,
+		blend = 0,
+		icons = "auto", -- "nerd"|"unicode"|"ascii"; auto: nerd if vim.g.have_nerd_font
 		width_ratio = 0.6,
 		height_ratio = 0.6,
-		preview_ratio = 0.45,
 	},
 	gotests = {
 		template_dir = nil,
@@ -36,6 +36,9 @@ M.config = {
 	testing = {
 		runner = "gotestsum", -- or "go"
 		go_test_args = { "-v", "-count=1" },
+		race = false, -- run with the race detector (needs a C compiler)
+		tags = {}, -- build tags for running and debugging tests
+		on_load = nil, -- fun("neotest"|"dap"): load those plugins if you do so lazily
 		summary = true, -- open the neotest summary for :GoTest and :GoTestAll
 		adapter = {}, -- more neotest-golang options
 		neotest = {}, -- neotest.setup() options, unused if you set up neotest yourself

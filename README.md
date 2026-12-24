@@ -66,7 +66,9 @@ require("gotools").setup({
   },
   ui = {
     border       = "rounded",   -- any nvim border style
-    blend        = 10,          -- winblend 0-100
+    blend        = 0,           -- winblend 0-100
+    icons        = "auto",      -- "nerd", "unicode" or "ascii"; auto uses nerd
+                                -- icons when vim.g.have_nerd_font is set
     width_ratio  = 0.6,         -- default float size (panels may override)
     height_ratio = 0.6,
   },
@@ -88,6 +90,9 @@ require("gotools").setup({
     runner       = "gotestsum",            -- or "go"
     go_test_args = { "-v", "-count=1" },   -- add "-race" if you have a C compiler
     summary      = true,   -- open the summary for :GoTest and :GoTestAll
+    race         = false,  -- race detector (needs cgo and a C compiler)
+    tags         = {},     -- build tags, for running and debugging
+    on_load      = nil,    -- fun("neotest"|"dap"), see "Your own neotest setup"
     adapter      = {},     -- more neotest-golang options
     neotest      = {},     -- neotest.setup() options (icons, mappings, ...)
   },
@@ -96,10 +101,33 @@ require("gotools").setup({
 })
 ```
 
-If you already call `require("neotest").setup()` yourself, gotools keeps your
-setup and only adds the Go adapter when it isn't there. In that case
-`testing.neotest` is unused, and so are the other adapter options if you
-configured neotest-golang yourself.
+### Your own neotest setup
+
+If you call `require("neotest").setup()` yourself, for example because you test
+other languages too, take the Go adapter from gotools. It has the options above:
+
+```lua
+require("neotest").setup({
+  adapters = {
+    require("gotools.testing").adapter(),
+    -- other languages
+  },
+})
+```
+
+gotools keeps your setup: `testing.neotest` is unused then. If you leave the Go
+adapter out, gotools adds it with the first test command. If you configure
+neotest-golang yourself, your options are kept, and race detector and build tags
+are added to them.
+
+If you load neotest or nvim-dap lazily, use `testing.on_load` to load them. It
+is called once with `"neotest"` before the first test command, and with `"dap"`
+before the first `:GoTestDebug`.
+
+neotest-golang's testify suite support is off by default: suites run as a whole
+through their `TestXxx` function. `adapter = { testify_enabled = true }` lists
+their methods one by one, but it only understands `s := &MySuite{}` followed by
+`suite.Run(t, s)`. In files that pass `new(MySuite)` directly, no tests are found.
 
 ### Missing tools
 
@@ -144,7 +172,13 @@ to run the command again instead.
 | `:GoTestLast`    | Repeat the last run                                      |
 | `:GoTestFailed`  | Rerun the tests that failed                              |
 | `:GoTestDebug`   | Debug the test at the cursor                             |
-| `:GoTestWatch`   | Toggle rerunning this file's tests on save (needs gopls) |
+| `:GoTestWatch`   | Toggle rerunning this file's tests when it, or a package it depends on, is saved |
+| `:GoTestCover[!] [pkg]` | Run tests and mark covered lines (default: this file's package; `!` clears) |
+| `:GoTestCoverSummary` | Coverage of each file, lowest first                 |
+| `:GoTestRace`    | Toggle the race detector                                 |
+| `:GoTestTags [tags]` | Set build tags; without tags, clear them             |
+| `:GoTestNextFailed` / `:GoTestPrevFailed` | Jump between failed tests       |
+| `:GoTestAttach`  | Follow the output of a running test                      |
 | `:GoTestStop[!]` | Stop the last run (`!`: choose which)                    |
 | `:GoTestSummary` | Toggle the test tree                                     |
 | `:GoTestOutput`  | Output of the test at the cursor                         |
@@ -201,9 +235,32 @@ Most panels share these keys:
 | `<CR>`        | Confirm / show details          |
 | `<Tab>`       | Switch pane (in split views)    |
 | `a` / `r`     | Accept / Reject (in diff views) |
-| `R`           | Re-run / Re-scan                |
+| `j` / `k`     | Next / previous entry in lists  |
 
-Each panel shows its keys in the bottom border.
+Each panel shows its keys in the bottom border. Running commands are listed in
+the bottom right corner.
+
+Colors come from your colorscheme. Override any `Gotools*` highlight group to
+change them (see `lua/gotools/ui/highlights.lua`).
+
+### Terminal
+
+The border shows whether the command is running, done, or failed, and how long
+it took. When it has finished, `r` runs it again and `q` closes it.
+
+### Quickfix
+
+`:GoVet` and the vulnerability panel list problems in the quickfix window. Your
+`'quickfixtextfunc'` draws the list if you have one; otherwise, or if it raises
+an error, gotools draws it in columns.
+
+### Status Dashboard (`:GotoolsStatus`)
+
+| Key          | Action                                |
+| ------------ | ------------------------------------- |
+| `<CR>` / `u` | Install or update the selected tool   |
+| `I`          | List missing tools                    |
+| `R`          | Check again                           |
 
 ### Test Summary (`:GoTestSummary`)
 
@@ -218,6 +275,9 @@ These are neotest's defaults. Press `?` there for the full list.
 | `i`       | Jump to the test            |
 | `J` / `K` | Next / previous failed test |
 | `m` / `R` | Mark / run marked           |
+
+If Go can't load a package (for example, a `.go` file is empty), the tests are
+not run and the problem is listed in the quickfix window.
 
 Failures also show as diagnostics and in the quickfix list (`:copen`).
 
@@ -263,6 +323,7 @@ lua/gotools/
 ├── health.lua            # :checkhealth gotools
 ├── tools.lua             # CLI checks, install prompts, installs
 ├── testing.lua           # neotest setup and :GoTest* commands
+├── cover.lua             # Cover profiles: signs and summary panel
 ├── async/
 │   └── job.lua           # vim.system wrapper (non-blocking)
 ├── utils/
@@ -279,6 +340,9 @@ lua/gotools/
 │   └── toolchain.lua     # Standard go commands
 └── ui/
     ├── window.lua        # Float/split window factory
+    ├── chrome.lua        # Panel titles and key hints
+    ├── glyphs.lua        # Icons, with unicode and ascii fallbacks
+    ├── quickfix.lua      # Quickfix list
     ├── highlights.lua    # Highlight group definitions
     ├── notify.lua        # Notifications & install prompts
     ├── terminal.lua      # Dedicated terminal manager

@@ -3,12 +3,18 @@ local job     = require("gotools.async.job")
 local tools   = require("gotools.tools")
 local bufutil = require("gotools.utils.buf")
 local diff_ui = require("gotools.ui.diff")
+local glyphs  = require("gotools.ui.glyphs")
 local win     = require("gotools.ui.window")
 local notify  = require("gotools.ui.notify")
 local M = {}
 
 local SUPPORTED_TAGS = { "json", "yaml", "bson", "db", "validate", "xml", "toml", "form", "mapstructure" }
 local TRANSFORMS = { "snakecase", "camelcase", "lispcase", "pascalcase", "titlecase", "keep" }
+-- What each makes of a field named UserName.
+local EXAMPLE = {
+  snakecase = "user_name", camelcase = "userName", lispcase = "user-name",
+  pascalcase = "UserName", titlecase = "User Name", keep = "UserName",
+}
 
 ---Build gomodifytags command. Uses -offset (selects the struct around the
 ---cursor, including nested/generic structs) and -modified (operates on the
@@ -62,38 +68,37 @@ local function edit_tags()
     if t == cfg.transform then t_idx = i end
   end
 
-  local first_tag_line
   local tag_at = {}
+  local panel_win
+
+  local MARKS = {
+    add    = { glyphs.get("add"), "GotoolsOk", "add" },
+    remove = { glyphs.get("remove"), "GotoolsError", "remove" },
+    none   = { glyphs.get("empty"), "GotoolsFaint", "" },
+  }
 
   local function render_panel()
     local b = win.builder()
-    b:add({ { "  File: " .. vim.fn.fnamemodify(file, ":t") .. "  Line: " .. row, "GotoolsDim" } })
     b:add("")
-    tag_at = {}
     for _, tag in ipairs(SUPPORTED_TAGS) do
-      local s    = tag_states[tag]
-      local icon = s == "add" and "+" or s == "remove" and "-" or " "
-      local hl_g = s == "add" and "GotoolsOk" or s == "remove" and "GotoolsError" or "GotoolsDim"
-      local l = b:add({
-        { "  [" }, { icon, hl_g }, { "]  " },
-        { tag, s ~= "none" and "GotoolsHeader" or nil },
-      })
-      tag_at[l] = tag
-      first_tag_line = first_tag_line or l
+      local mark = MARKS[tag_states[tag]]
+      b:add({
+        { "  " }, { mark[1], mark[2] }, { "  " },
+        { ("%-14s"):format(tag), tag_states[tag] ~= "none" and "GotoolsHeader" or nil },
+        { mark[3], mark[2] },
+      }, tag)
     end
     b:add("")
-    b:add({ { "  Transform:  " }, { "← " .. TRANSFORMS[t_idx] .. " →", "GotoolsValue" }, { "  (h/l)", "GotoolsDim" } })
+    b:add({ { "  Naming", "GotoolsSubHeader" }, { "  UserName ", "GotoolsDim" }, { glyphs.get("arrow"), "GotoolsFaint" },
+      { " " .. EXAMPLE[TRANSFORMS[t_idx]], "GotoolsValue" } })
+    local strip = { { " " } }
+    for i, name in ipairs(TRANSFORMS) do
+      strip[#strip + 1] = { " " .. name .. " ", i == t_idx and "GotoolsActive" or "GotoolsDim" }
+    end
+    b:add(strip)
+    tag_at = b.meta
     win.set_lines(panel_buf, b.lines, b.hls)
   end
-
-  render_panel()
-  local panel_win = win.open_float(panel_buf, {
-    title   = " Struct Tags ",
-    footer  = " a add · d/x remove · n none · <Space> cycle · <CR> preview · q cancel ",
-    height  = #SUPPORTED_TAGS + 5,
-    w_ratio = 0.45,
-  })
-  vim.api.nvim_win_set_cursor(panel_win, { first_tag_line, 0 })
 
   local function tag_at_cursor()
     return tag_at[vim.api.nvim_win_get_cursor(panel_win)[1]]
@@ -161,33 +166,38 @@ local function edit_tags()
 
         local s, e = res.start, res["end"]
         local orig = vim.api.nvim_buf_get_lines(bufnr, s - 1, e, false)
-        diff_ui.show(orig, res.lines, "gomodifytags preview", function(new_lines)
+        local shown = diff_ui.show(orig, res.lines, "struct tags", function(new_lines)
           if not valid() then
             notify.warn("gomodifytags: buffer changed since preview, not applied")
             return
           end
           vim.api.nvim_buf_set_lines(bufnr, s - 1, e, false, new_lines)
           notify.info("gomodifytags: tags updated")
-        end)
+        end, { left_label = ("%s:%d"):format(vim.fn.fnamemodify(file, ":t"), s) })
+        if not shown then
+          notify.info("gomodifytags: the struct already has these tags")
+        end
       end,
     })
   end
 
-  win.buf_map(panel_buf, {
-    ["<CR>"]    = apply_tags,
-    ["q"]       = function() win.close(panel_win) end,
-    ["<Esc>"]   = function() win.close(panel_win) end,
-    ["a"]       = set_state("add"),
-    ["d"]       = set_state("remove"),
-    ["x"]       = set_state("remove"),
-    ["r"]       = set_state("remove"),
-    ["n"]       = set_state("none"),
-    ["<Space>"] = set_state("cycle"),
-    ["<Right>"] = cycle_transform(1),
-    ["l"]       = cycle_transform(1),
-    ["<Left>"]  = cycle_transform(-1),
-    ["h"]       = cycle_transform(-1),
+  render_panel()
+  panel_win = win.open_float(panel_buf, {
+    title = { "struct tags", ("%s:%d"):format(vim.fn.fnamemodify(file, ":t"), row) },
+    fit   = true,
+    wrap  = false,
+    keys  = {
+      { "<CR>", apply_tags, "preview" },
+      { "<Space>", set_state("cycle"), "cycle" },
+      { "a", set_state("add"), "add" },
+      { { "d", "x", "r" }, set_state("remove"), "remove" },
+      { "n", set_state("none"), "clear" },
+      { { "l", "<Right>" }, cycle_transform(1) },
+      { { "h", "<Left>" }, cycle_transform(-1) },
+      { "h/l", nil, "naming" },
+    },
   })
+  win.navigate(panel_win, panel_buf, function() return tag_at end)
 end
 
 ---Show interactive tag editor UI

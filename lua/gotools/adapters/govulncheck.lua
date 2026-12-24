@@ -7,6 +7,8 @@
 local job     = require("gotools.async.job")
 local detect  = require("gotools.utils.detect")
 local tools   = require("gotools.tools")
+local glyphs  = require("gotools.ui.glyphs")
+local quickfix = require("gotools.ui.quickfix")
 local win     = require("gotools.ui.window")
 local spinner = require("gotools.ui.spinner")
 local notify  = require("gotools.ui.notify")
@@ -42,9 +44,9 @@ end
 
 local LEVELS = { "called", "imported", "required" }
 local LEVEL_INFO = {
-  called   = { title = "Called — your code reaches a vulnerable symbol", hl = "GotoolsVulnHigh", icon = "●" },
-  imported = { title = "Imported — vulnerable package imported, symbol not called", hl = "GotoolsVulnMedium", icon = "◐" },
-  required = { title = "Required — vulnerable module required, package not imported", hl = "GotoolsVulnLow", icon = "○" },
+  called   = { name = "Called", about = "your code reaches a vulnerable symbol", hl = "GotoolsVulnHigh", icon = "full" },
+  imported = { name = "Imported", about = "vulnerable package imported, symbol not called", hl = "GotoolsVulnMedium", icon = "half" },
+  required = { name = "Required", about = "vulnerable module required, package not imported", hl = "GotoolsVulnLow", icon = "empty" },
 }
 
 ---Fold findings into one entry per OSV id at its most specific level.
@@ -94,22 +96,20 @@ end
 local function scan(pkg)
   local bin = state.get("config").tools.govulncheck.bin
   local cwd = detect.find_module_root(vim.api.nvim_buf_get_name(0)) or vim.uv.cwd()
-  local sid = spinner.start("govulncheck: scanning " .. pkg .. "…")
+  local sid = spinner.start("govulncheck " .. pkg)
 
   job.run({
     cmd     = { bin, "-format", "json", pkg },
     cwd     = cwd,
     on_exit = function(code, stdout, stderr)
+      spinner.stop(sid)
       local objs = M.decode_stream(vim.split(stdout, "\n", { plain = true }))
-      if code ~= 0 and #objs == 0 then
-        spinner.stop(sid)
+      -- Any failure: a partial stream must not pass for "no vulnerabilities".
+      if code ~= 0 then
         notify.error("govulncheck: " .. vim.trim(stderr ~= "" and stderr or stdout))
         return
       end
       local vulns = M.build_report(objs)
-      local called = #vim.tbl_filter(function(v) return v.level == "called" end, vulns)
-      spinner.stop(sid, called > 0 and ("govulncheck: %d vulnerabilities affect your code"):format(called)
-        or "govulncheck: no called vulnerabilities ✓")
       state.set("vuln_cache", vulns)
       M._show_panel(vulns, pkg, cwd)
     end,
@@ -122,158 +122,167 @@ function M.run(pkg)
   tools.ensure({ "go", "govulncheck" }, function() scan(pkg or "./...") end)
 end
 
-local function trace_lines(trace, cwd)
-  local out = {}
-  -- trace[1] is the vulnerable symbol, the last frame is your entry point.
-  for i = #trace, 1, -1 do
-    local fr = trace[i]
-    local name = (fr.package or fr.module or "?")
-    if fr["function"] then
-      name = name .. "." .. (fr.receiver and (fr.receiver .. ".") or "") .. fr["function"]
-    end
-    local pos = fr.position
-    local loc = pos and pos.filename and ("%s:%d:%d"):format(pos.filename, pos.line or 0, pos.column or 0)
-    table.insert(out, { text = name, loc = loc, pos = pos, cwd = cwd })
+---Path of a trace position on disk, or nil. Positions in your module are
+---relative to its root; those in dependencies are relative to *their* module,
+---whose directory govulncheck doesn't tell.
+local function local_file(pos, cwd)
+  if not (pos and pos.filename) then return nil end
+  local name = pos.filename
+  if not name:match("^%a:[\\/]") and not name:match("^/") then
+    name = vim.fs.joinpath(cwd, name)
   end
-  return out
+  return vim.fn.filereadable(name) == 1 and vim.fs.normalize(name) or nil
 end
 
-local function show_details(v, cwd)
+local function versioned(v)
+  return v.module .. (v.version ~= "" and ("@" .. v.version) or "")
+end
+
+---@param close_list fun() closes the list the details were opened from
+local function show_details(v, cwd, close_list)
   local b = win.builder()
   local info = LEVEL_INFO[v.level]
-  b:add({ { "  " }, { v.id, info.hl }, { #v.aliases > 0 and ("  (" .. table.concat(v.aliases, ", ") .. ")") or "", "GotoolsDim" } })
+  local url = "https://pkg.go.dev/vuln/" .. v.id
   b:add("")
-  if v.summary ~= "" then b:add({ { "  " .. v.summary, "GotoolsHeader" } }) end
-  b:add("")
-  b:add({ { "  Module:   " }, { v.module .. (v.version ~= "" and ("@" .. v.version) or ""), "GotoolsValue" } })
-  b:add({ { "  Fixed in: " }, { v.fixed or "no fix available", v.fixed and "GotoolsOk" or "GotoolsError" } })
-  b:add({ { "  Status:   " }, { info.title, info.hl } })
-  b:add({ { "  More:     " }, { "https://pkg.go.dev/vuln/" .. v.id, "Underlined" } }, { url = "https://pkg.go.dev/vuln/" .. v.id })
-  if v.details ~= "" then
+  if v.summary ~= "" then
+    b:add({ { "  " .. v.summary, "GotoolsHeader" } })
     b:add("")
-    for _, l in ipairs(vim.split(v.details, "\n")) do b:add("  " .. l) end
   end
+  local function field(name, value, hl, meta)
+    b:add({ { ("  %-10s"):format(name), "GotoolsDim" }, { value, hl } }, meta)
+  end
+  field("Status", info.name .. ": " .. info.about, info.hl)
+  field("Module", versioned(v), "GotoolsValue")
+  field("Fixed in", v.fixed or "no fix available", v.fixed and "GotoolsOk" or "GotoolsError")
+  if #v.aliases > 0 then field("Aliases", table.concat(v.aliases, ", ")) end
+  field("More", url, "Underlined", { url = url })
+
   if #v.traces > 0 then
     b:add("")
-    b:add({ { "  Call paths (<CR> on a location to jump):", "GotoolsSubHeader" } })
-    for _, tr in ipairs(v.traces) do
-      for depth, fr in ipairs(trace_lines(tr, cwd)) do
+    b:add({ { "  Call paths", "GotoolsSubHeader" } })
+    for n, trace in ipairs(v.traces) do
+      if n > 1 then b:add("") end
+      -- trace[1] is the vulnerable symbol, the last frame is your entry point.
+      for i = #trace, 1, -1 do
+        local fr = trace[i]
+        local depth = #trace - i
+        local name = fr.package or fr.module or "?"
+        if fr["function"] then
+          name = name .. "." .. (fr.receiver and (fr.receiver .. ".") or "") .. fr["function"]
+        end
+        local pos = fr.position
+        local file = local_file(pos, cwd)
         b:add({
-          { "    " .. string.rep("  ", depth - 1) .. (depth > 1 and "→ " or "") },
-          { fr.text },
-          { fr.loc and ("  " .. fr.loc) or "", "GotoolsDim" },
-        }, fr.pos and fr.pos.filename and fr or nil)
+          { "  " .. ("  "):rep(depth) },
+          { depth > 0 and glyphs.get("corner") .. " " or "", "GotoolsFaint" },
+          { name, i == 1 and info.hl or nil },
+          { pos and pos.filename and ("  %s:%d"):format(pos.filename, pos.line or 0) or "",
+            file and "Underlined" or "GotoolsDim" },
+        }, file and { file = file, line = pos.line, col = pos.column } or nil)
       end
-      b:add("")
     end
+  end
+  if v.details ~= "" then
+    b:add("")
+    b:add({ { "  Details", "GotoolsSubHeader" } })
+    for _, l in ipairs(vim.split(vim.trim(v.details), "\n")) do b:add("  " .. l) end
   end
 
   local d_buf = win.scratch_buf("gotools_vuln_detail", false)
   win.set_lines(d_buf, b.lines, b.hls)
-  local d_win = win.open_float(d_buf, {
-    title   = " " .. v.id .. " ",
-    footer  = " <CR> jump / open link · q close ",
+  local d_win
+  d_win = win.open_float(d_buf, {
+    title   = { v.id, { info.name:lower(), info.hl } },
     h_ratio = 0.6,
     w_ratio = 0.65,
     zindex  = 60,
-  })
-
-  local function close() win.close(d_win) end
-  win.buf_map(d_buf, {
-    ["q"]     = close,
-    ["<Esc>"] = close,
-    ["<CR>"]  = function()
-      local m = b.meta[vim.api.nvim_win_get_cursor(d_win)[1]]
-      if not m then return end
-      if m.url then
-        vim.ui.open(m.url)
-        return
-      end
-      local fname = m.pos.filename
-      if not fname:match("^%a:[\\/]") and not fname:match("^/") then
-        fname = vim.fs.joinpath(m.cwd, fname)
-      end
-      close()
-      vim.cmd("edit " .. vim.fn.fnameescape(fname))
-      pcall(vim.api.nvim_win_set_cursor, 0, { m.pos.line or 1, math.max((m.pos.column or 1) - 1, 0) })
-    end,
+    keys    = {
+      { "<CR>", function()
+        local m = b.meta[vim.api.nvim_win_get_cursor(d_win)[1]]
+        if not m then return end
+        if m.url then
+          vim.ui.open(m.url)
+          return
+        end
+        -- Both floats have to go, or the file would open inside the list.
+        win.close(d_win)
+        close_list()
+        vim.cmd("edit " .. vim.fn.fnameescape(m.file))
+        pcall(vim.api.nvim_win_set_cursor, 0, { m.line or 1, math.max((m.col or 1) - 1, 0) })
+      end, "jump / open link" },
+    },
   })
 end
 
 function M._show_panel(vulns, pkg, cwd)
   local buf = win.scratch_buf("gotools_vulns", false)
   local b = win.builder()
+  local grouped = { called = {}, imported = {}, required = {} }
+  for _, v in ipairs(vulns) do table.insert(grouped[v.level], v) end
 
+  b:add("")
   if #vulns == 0 then
-    b:add("")
-    b:add({ { "  ✓  No known vulnerabilities in " .. pkg, "GotoolsOk" } })
-  else
-    local grouped = { called = {}, imported = {}, required = {} }
-    for _, v in ipairs(vulns) do table.insert(grouped[v.level], v) end
-    for _, level in ipairs(LEVELS) do
-      local group = grouped[level]
-      if #group > 0 then
-        local info = LEVEL_INFO[level]
-        b:add("")
-        b:add({ { "  " .. info.icon .. "  " .. info.title .. " (" .. #group .. ")", info.hl } })
-        for _, v in ipairs(group) do
-          b:add({
-            { "    " }, { ("%-16s"):format(v.id), info.hl },
-            { "  " }, { v.module .. (v.version ~= "" and ("@" .. v.version) or ""), "GotoolsValue" },
-            { v.fixed and ("  → " .. v.fixed) or "  (no fix)", v.fixed and "GotoolsOk" or "GotoolsError" },
-          }, v)
-          if v.summary ~= "" then
-            b:add({ { "      " .. v.summary, "GotoolsDim" } }, v)
-          end
+    b:add({ { "  " .. glyphs.get("ok"), "GotoolsOk" }, { "  No known vulnerabilities" } })
+  end
+  local title = { "govulncheck", pkg }
+  for _, level in ipairs(LEVELS) do
+    local group, info = grouped[level], LEVEL_INFO[level]
+    if #group > 0 then
+      table.insert(title, { ("%d %s"):format(#group, level), info.hl })
+      if #b.lines > 1 then b:add("") end
+      b:add({ { "  " .. glyphs.get(info.icon) .. "  " .. info.name, info.hl }, { "  " .. info.about, "GotoolsDim" } })
+      for _, v in ipairs(group) do
+        b:add({
+          { "     " }, { ("%-14s"):format(v.id), "GotoolsHeader" },
+          { "  " }, { versioned(v), "GotoolsValue" },
+          { "  " .. glyphs.get("arrow") .. " ", "GotoolsFaint" },
+          { v.fixed or "no fix", v.fixed and "GotoolsOk" or "GotoolsError" },
+        }, v)
+        if v.summary ~= "" then
+          b:add({ { "     " .. v.summary, "GotoolsDim" } }, v)
         end
       end
     end
   end
-
   win.set_lines(buf, b.lines, b.hls)
-  local panel_win = win.open_float(buf, {
-    title   = " govulncheck — " .. pkg .. " ",
-    footer  = " <CR> details · Q quickfix (called) · r rescan · q close ",
-    w_ratio = 0.75,
-    h_ratio = 0.75,
-  })
 
-  win.buf_map(buf, {
-    ["q"]     = function() win.close(panel_win) end,
-    ["<Esc>"] = function() win.close(panel_win) end,
-    ["<CR>"]  = function()
-      local v = b.meta[vim.api.nvim_win_get_cursor(panel_win)[1]]
-      if v then show_details(v, cwd) end
-    end,
-    ["Q"]     = function()
-      local qf = {}
-      for _, v in ipairs(vulns) do
-        for _, tr in ipairs(v.traces) do
-          -- Report the call site in your code (last frame with a position).
-          for i = #tr, 1, -1 do
-            local pos = tr[i].position
-            if pos and pos.filename then
-              local fname = pos.filename
-              if not fname:match("^%a:[\\/]") and not fname:match("^/") then
-                fname = vim.fs.joinpath(cwd, fname)
-              end
-              table.insert(qf, { filename = fname, lnum = pos.line, col = pos.column, type = "W",
-                text = ("%s: %s (fixed in %s)"):format(v.id, v.summary, v.fixed or "n/a") })
-              break
-            end
+  local panel_win
+  local function close() win.close(panel_win) end
+
+  local function to_quickfix()
+    local items = {}
+    for _, v in ipairs(vulns) do
+      for _, tr in ipairs(v.traces) do
+        -- The call site in your code: the last frame with a position.
+        for i = #tr, 1, -1 do
+          local pos = tr[i].position
+          local file = local_file(pos, cwd)
+          if file then
+            table.insert(items, { filename = file, lnum = pos.line, col = pos.column, type = "W",
+              text = ("%s: %s (fixed in %s)"):format(v.id, v.summary, v.fixed or "n/a") })
+            break
           end
         end
       end
-      if #qf == 0 then
-        notify.info("govulncheck: no call sites to list")
-        return
-      end
-      vim.fn.setqflist({}, " ", { title = "govulncheck " .. pkg, items = qf })
-      win.close(panel_win)
-      vim.cmd("copen")
-    end,
-    ["r"]     = function() win.close(panel_win); M.run(pkg) end,
-  })
+    end
+    if #items == 0 then
+      notify.info("govulncheck: no call sites to list")
+      return
+    end
+    close()
+    quickfix.open("govulncheck " .. pkg, items)
+  end
+
+  local keys = { { "r", function() close(); M.run(pkg) end, "rescan" } }
+  if #vulns > 0 then
+    table.insert(keys, 1, { "<CR>", function()
+      local v = b.meta[vim.api.nvim_win_get_cursor(panel_win)[1]]
+      if v then show_details(v, cwd, close) end
+    end, "details" })
+    table.insert(keys, 2, { "Q", to_quickfix, "quickfix" })
+  end
+  panel_win = win.open_float(buf, { title = title, fit = true, keys = keys })
+  win.navigate(panel_win, buf, function() return b.meta end)
 end
 
 return M

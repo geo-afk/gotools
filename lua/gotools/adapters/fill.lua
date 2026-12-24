@@ -81,7 +81,7 @@ local function via_cli(tool, bufnr, file)
   local text   = bufutil.text(bufnr)
   local offset = bufutil.byte_offset(bufnr, row, col)
   local valid  = bufutil.guard(bufnr)
-  local sid    = spinner.start(tool .. ": filling…")
+  local sid    = spinner.start(tool .. ": filling")
 
   job.run({
     cmd   = { cfg.bin, "-modified", "-file", file, "-offset", tostring(offset) },

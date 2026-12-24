@@ -38,6 +38,10 @@ function M.clear_tool_versions()
   _state.tool_versions = {}
 end
 
+function M.clear_tool_version(name)
+  _state.tool_versions[name] = nil
+end
+
 function M.tool_version(name)
   return _state.tool_versions[name]
 end

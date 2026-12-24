@@ -1,84 +1,73 @@
 -- lua/gotools/ui/diff.lua
--- Generic diff preview + accept/reject UI, using Neovim's native diff mode
+-- Diff preview + accept/reject UI, using Neovim's native diff mode
 -- (proper add/change/delete highlighting, folded context, synced scrolling).
+local glyphs = require("gotools.ui.glyphs")
 local win = require("gotools.ui.window")
 local M = {}
 
----Show a split float: left=current, right=proposed change.
----on_accept receives the new_lines table.
+local diff_fn = (vim.text and vim.text.diff) or vim.diff
+
+local function joined(lines)
+  return #lines > 0 and table.concat(lines, "\n") .. "\n" or ""
+end
+
+---Show the current text on the left and the proposed text on the right.
+---on_accept receives the new_lines table. Returns false, without opening
+---anything, if both are the same.
 ---@param original_lines string[]
 ---@param new_lines string[]
 ---@param title string
 ---@param on_accept fun(lines: string[])
----@param opts? { ft?: string, left_label?: string, right_label?: string }
+---@param opts? { ft?: string, left_label?: string }
+---@return boolean shown
 function M.show(original_lines, new_lines, title, on_accept, opts)
   opts = opts or {}
-  local ft = opts.ft or "go"
-  local panes = win.open_split_float(" " .. title .. " ", {
-    left_ft  = ft,
-    right_ft = ft,
-    w_ratio  = 0.9,
-    h_ratio  = 0.8,
-    footer   = " <CR>/a accept · r/q reject · <Tab> switch pane · ]c/[c next/prev change ",
+  local hunks = diff_fn(joined(original_lines), joined(new_lines), { result_type = "indices" })
+  if #hunks == 0 then
+    return false
+  end
+  local added, removed = 0, 0
+  for _, h in ipairs(hunks) do
+    removed, added = removed + h[2], added + h[4]
+  end
+
+  local panes
+  local function accept()
+    panes.close()
+    on_accept(new_lines)
+  end
+  panes = win.open_split({
+    ft    = opts.ft or "go",
+    lines = math.max(#original_lines, #new_lines) + removed + 1,
+    left  = { title = { title, opts.left_label or "current" } },
+    right = { title = {
+      "proposed",
+      { "+" .. added, "GotoolsOk" },
+      { glyphs.tier() == "ascii" and "-" .. removed or "−" .. removed, "GotoolsError" },
+    } },
+    keys  = {
+      { { "<CR>", "a" }, accept, "accept" },
+      { "r", function() panes.close() end, "reject" },
+      { "]c", nil, "next change" },
+      { "[c", nil, "previous" },
+      { "<Tab>", function()
+        local cur = vim.api.nvim_get_current_win()
+        vim.api.nvim_set_current_win(cur == panes.left_win and panes.right_win or panes.left_win)
+      end, "switch pane" },
+    },
   })
 
   win.set_lines(panes.left_buf, #original_lines > 0 and original_lines or { "" })
   win.set_lines(panes.right_buf, new_lines)
-
-  vim.wo[panes.left_win].winbar  = " " .. (opts.left_label or "Original")
-  vim.wo[panes.right_win].winbar = " " .. (opts.right_label or "Proposed")
-
   for _, w in ipairs({ panes.left_win, panes.right_win }) do
     vim.api.nvim_win_call(w, function() vim.cmd("diffthis") end)
-    vim.wo[w].foldcolumn = "0"
-    vim.wo[w].cursorline = true
-  end
-  -- Jump to the first change in the proposed pane.
-  vim.api.nvim_win_call(panes.left_win, function()
-    pcall(vim.cmd, "normal! gg]c")
-  end)
-
-  local closed = false
-  local function close_all()
-    if closed then return end
-    closed = true
-    for _, w in ipairs({ panes.left_win, panes.right_win }) do
-      if vim.api.nvim_win_is_valid(w) then
-        vim.api.nvim_win_call(w, function() pcall(vim.cmd, "diffoff") end)
-      end
-    end
-    for _, w in ipairs({ panes.left_win, panes.right_win, panes.cont_win }) do
-      win.close(w)
-    end
+    vim.api.nvim_set_option_value("foldcolumn", "0", { win = w, scope = "local" })
   end
 
-  local function accept()
-    close_all()
-    on_accept(new_lines)
-  end
-
-  for _, buf in ipairs({ panes.left_buf, panes.right_buf }) do
-    win.buf_map(buf, {
-      ["<CR>"] = accept,
-      ["a"]    = accept,
-      ["r"]    = close_all,
-      ["q"]    = close_all,
-      ["<Esc>"]= close_all,
-      ["<Tab>"]= function()
-        local cur = vim.api.nvim_get_current_win()
-        vim.api.nvim_set_current_win(cur == panes.left_win and panes.right_win or panes.left_win)
-      end,
-    })
-  end
-end
-
----Apply lines to a buffer at a given range.
----@param bufnr integer
----@param lines string[]
----@param start_line integer  0-indexed
----@param end_line integer    0-indexed, exclusive
-function M.apply_to_buf(bufnr, lines, start_line, end_line)
-  vim.api.nvim_buf_set_lines(bufnr, start_line, end_line, false, lines)
+  -- `]c` from the top would skip a change that starts on the first line.
+  local first = math.min(math.max(hunks[1][3], 1), #new_lines)
+  pcall(vim.api.nvim_win_set_cursor, panes.right_win, { first, 0 })
+  return true
 end
 
 return M

@@ -38,6 +38,16 @@ function M.get_version_async(bin, callback)
 	})
 end
 
+---@param callback fun(version: string|nil) e.g. "go1.27.5"
+function M.go_version(callback)
+	job.run({
+		cmd = { "go", "env", "GOVERSION" },
+		on_exit = function(code, stdout)
+			callback(code == 0 and vim.trim(stdout) or nil)
+		end,
+	})
+end
+
 ---Fetch versions for every available tool (used by the status dashboard).
 ---@param tools_cfg table
 ---@param on_done fun()
@@ -166,6 +176,8 @@ end
 ---@param base string directory relative paths are resolved against
 ---@return { filename: string, lnum: integer, col: integer|nil, text: string }|nil
 function M.parse_loc(line, base)
+	-- Some tools put their name first: "vet: ./a.go:1:2: …", "doc: a.go:1:1: …"
+	line = line:gsub("^%s*%l+: ", ""):gsub("^%s*%l+%.exe: ", "")
 	local path, lnum, rest = line:match("^%s*(%a:[\\/][^:]-%.go):(%d+):?(.*)$")
 	if not path then
 		path, lnum, rest = line:match("^%s*([^:%s][^:]-%.go):(%d+):?(.*)$")
@@ -181,6 +193,28 @@ function M.parse_loc(line, base)
 		path = vim.fs.joinpath(base, (path:gsub("^%.[\\/]", "")))
 	end
 	return { filename = vim.fs.normalize(path), lnum = tonumber(lnum), col = tonumber(col), text = msg }
+end
+
+---Every distinct location in a tool's output, as quickfix items.
+---@param output string
+---@param base string directory relative paths are resolved against
+---@param severity "E"|"W"
+---@return table[]
+function M.parse_locs(output, base, severity)
+	local items, seen = {}, {}
+	for _, line in ipairs(vim.split(output, "\n", { plain = true })) do
+		local loc = M.parse_loc(line, base)
+		if loc then
+			loc.type = severity
+			-- A package and its test variant report the same problem twice.
+			local key = ("%s:%d:%d:%s"):format(loc.filename, loc.lnum, loc.col or 0, loc.text)
+			if not seen[key] then
+				seen[key] = true
+				table.insert(items, loc)
+			end
+		end
+	end
+	return items
 end
 
 function M.is_windows()

@@ -10,6 +10,21 @@ local M = {}
 -- debugging), so these are offered when a command needs them, not on startup.
 M.on_demand = { fillstruct = true, fillswitch = true, goimports = true, dlv = true }
 
+-- What each tool is for, as shown in the panels.
+M.purpose = {
+	go = "toolchain (required)",
+	gotests = "generate tests",
+	gomodifytags = "edit struct tags",
+	iferr = "insert error checks",
+	gopls = "language server",
+	goimports = "organize imports",
+	dlv = "debug tests",
+	gotestsum = "run tests",
+	fillstruct = "fill structs",
+	fillswitch = "fill switches",
+	govulncheck = "scan for vulnerabilities",
+}
+
 local installing = {} -- { [name] = true }
 local declined = {} -- optional tools the user said no to in this session
 
@@ -128,7 +143,7 @@ local function install_one(name, done)
 		})
 		return
 	end
-	local sid = spinner.start(("installing %s…"):format(name))
+	local sid = spinner.start(("installing %s"):format(name))
 	job.run({
 		cmd = to_argv(spec.install),
 		-- Outside the project: its go.work / GOFLAGS=-mod=vendor must not matter.
